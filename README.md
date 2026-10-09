@@ -418,6 +418,23 @@ improve on it:
   structural path, adds noise rather than useful shortcuts. The code is
   kept (opt-in via `pheromone_rewire.use_feature_candidates`) but not used
   by default.
+- **Deeper structural candidates** (`n_hop_edge_index` in `pherognn/data.py`,
+  `pheromone_rewire.max_candidate_hop: 3`, `configs/final_rewire_3hop_pilot.yaml`:
+  unions the strict 2-hop pool with a strict 3-hop pool) did not broaden the
+  win either, at 5 seeds — same qualitative picture, Amazon Photo slightly
+  weaker than the 2-hop-only result ($+0.0009$ vs $+0.0028$), Coauthor CS
+  still null despite real rewiring activity there. The candidate pool's
+  depth was not the bottleneck.
+- **The SAGE backbone instead of PheroConv's GCN-style one**
+  (`PheroRewireSAGE`, `configs/final_rewire_sage_pilot.yaml`): tests whether
+  rewiring generalizes past the one backbone it was found on, specifically
+  on the heterophilic/large graphs where plain GraphSAGE already dominates
+  GCN-style aggregation. It does not: `pherognn_rewire_sage` loses to plain
+  GraphSAGE on every dataset at 5 seeds (inheriting `pherognn_sage`'s
+  reweighting harm), and adds essentially nothing over `pherognn_sage`
+  alone (differences of $0.0000$–$0.003$ almost everywhere) -- rewiring on
+  top of a backbone whose reweighting is already harmful does not rescue
+  it.
 - **Adding `pherognn_rewire` to `PHEROGNN_SELECT_FAMILY`**
   (`configs/final_select_refix2.yaml`) made `pherognn_select` significantly
   *worse* than `baseline_select` on Texas ($-0.119$, $p_{holm}=0.048$) — it

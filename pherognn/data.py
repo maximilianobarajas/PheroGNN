@@ -30,6 +30,34 @@ def two_hop_edge_index(edge_index: torch.Tensor, num_nodes: int) -> torch.Tensor
     return torch.tensor(np.stack([A2.row, A2.col]), dtype=torch.long)
 
 
+def n_hop_edge_index(edge_index: torch.Tensor, num_nodes: int, hops: int) -> torch.Tensor:
+    """Strict n-hop candidate pairs: reachable via a walk of exactly `hops`
+    steps that is not already reachable in any shorter number of steps (or
+    a self-loop). Generalizes two_hop_edge_index (hops=2) to deeper
+    candidate pools for PheroRewire -- unlike feature-similarity candidates
+    (which proved harmful: they connect nodes that merely look alike, not
+    nodes reachable via a meaningful structural path), this stays purely
+    graph-topological, just reaching further than 2 hops."""
+    if hops < 2:
+        raise ValueError("n_hop_edge_index is only meaningful for hops >= 2")
+    src, dst = edge_index.cpu().numpy()
+    A = sp.coo_matrix((np.ones(len(src)), (src, dst)), shape=(num_nodes, num_nodes)).tocsr()
+    A.data[:] = 1
+    power = A.copy()
+    union = A.copy()
+    for k in range(2, hops + 1):
+        power = (power @ A).tocsr()
+        power.data[:] = 1
+        if k < hops:
+            union = (union + power).tocsr()
+            union.data[:] = 1
+    strict = power - power.multiply(union)
+    strict.setdiag(0)
+    strict.eliminate_zeros()
+    strict = strict.tocoo()
+    return torch.tensor(np.stack([strict.row, strict.col]), dtype=torch.long)
+
+
 def feature_similarity_edge_index(x: torch.Tensor, edge_index: torch.Tensor,
                                    num_nodes: int, k: int = 10,
                                    chunk_size: int = 2000) -> torch.Tensor:
@@ -277,5 +305,10 @@ def load_dataset(name: str, cfg: dict, seed: int) -> Data:
         feat_k = int(rewire_cfg.get("feature_candidate_k", 10))
         data.edge_index_feat_sim = feature_similarity_edge_index(
             data.x, data.edge_index, data.num_nodes, k=feat_k)
+    max_hop = int(rewire_cfg.get("max_candidate_hop", 2))
+    if max_hop > 2:
+        extra = [n_hop_edge_index(data.edge_index, data.num_nodes, h)
+                 for h in range(3, max_hop + 1)]
+        data.edge_index_nhop = torch.cat(extra, dim=1) if extra else torch.zeros((2, 0), dtype=torch.long)
 
     return data

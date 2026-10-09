@@ -1340,30 +1340,38 @@ class PheroH2(nn.Module):
         }
 
 
-class PheroRewire(nn.Module):
+class _PheroRewireBase(nn.Module):
     """ACO-guided dynamic graph rewiring. Every other PheroGNN variant only
     re-weights edges that already exist in the input graph -- a capability
     a plain ensemble of fixed-structure literature architectures can partly
     emulate (confirmed this session: PheroGNN-Select's advantage over a
     pheromone-free validation-selected ensemble of the same backbones was
     only significant on 3/8 datasets). This mechanism instead maintains a
-    second "scout" pheromone trail over the strict 2-hop candidate pool
-    (pairs reachable in exactly two hops that are not already 1-hop
-    neighbors -- the same pool PheroH2 uses) and reinforces it with a
-    train-label-derived reliability signal propagated a few hops through
-    the *active* graph (never touching val/test labels, only the model's
-    own predictions plus the same train-only reward_node every other
-    variant already uses). A candidate edge accumulates pheromone when it
-    would connect two regions of the graph the model is already confident
-    and class-consistent about. Periodically the strongest scouted
-    candidates are PROMOTED into the active edge set and begin participating
-    in real message passing -- the actual ACO phenomenon of ants converging
-    on and physically reinforcing a shortcut path, not just re-weighting the
-    one they started on. No literature backbone here (GCN/GAT/SAGE/APPNP/
-    GCNII/GPR-GNN/FAGCN all only ever see the original edge_index) and no
-    validation-only ensemble over them can synthesize a new edge, so a
-    genuine gain here cannot be explained away the way part of the rest of
-    the family's gains were.
+    second "scout" pheromone trail over a candidate pool of not-yet-active
+    pairs (by default the strict 2-hop pool PheroH2 uses; optionally
+    extended with deeper strict-n-hop pools or feature-similarity pairs --
+    see `pherognn/data.py`) and reinforces it with a train-label-derived
+    reliability signal propagated a few hops through the *active* graph
+    (never touching val/test labels, only the model's own predictions plus
+    the same train-only reward_node every other variant already uses). A
+    candidate edge accumulates pheromone when it would connect two regions
+    of the graph the model is already confident and class-consistent about.
+    Periodically the strongest scouted candidates are PROMOTED into the
+    active edge set and begin participating in real message passing -- the
+    actual ACO phenomenon of ants converging on and physically reinforcing
+    a shortcut path, not just re-weighting the one they started on. No
+    literature backbone here (GCN/GAT/SAGE/APPNP/GCNII/GPR-GNN/FAGCN all
+    only ever see the original edge_index) and no validation-only ensemble
+    over them can synthesize a new edge, so a genuine gain here cannot be
+    explained away the way part of the rest of the family's gains were.
+
+    This base class holds everything that does not depend on the per-layer
+    message-passing operator (the scout trail, promotion, bookkeeping).
+    Subclasses set `self.c1`/`self.c2` to a PheroConv-compatible layer
+    (signature `forward(x, edge_index, tau)`) -- see `PheroRewire`
+    (PheroConv/GCN-style backbone) and `PheroRewireSAGE` (PheroConvSAGE/
+    mean-aggregation backbone, for datasets where SAGE's architecture
+    already dominates GCN-style aggregation on its own).
     """
 
     # train_one() checkpoints by deep-copying the whole module instead of
@@ -1373,7 +1381,7 @@ class PheroRewire(nn.Module):
     # that epoch's edge count and the final one's.
     dynamic_structure = True
 
-    def __init__(self, in_dim, hidden, out_dim, dropout, edge_index, edge_index_2hop,
+    def __init__(self, dropout, edge_index, edge_index_2hop,
                  tau0=1.0, tau_min=0.05, tau_max=5.0,
                  evaporation_rate=0.08, reinforcement_rate=0.35,
                  credit_hops=1, credit_decay=0.5, tau_eps=1e-8,
@@ -1382,8 +1390,6 @@ class PheroRewire(nn.Module):
                  promote_every=25, promote_warmup=30, promote_cap_fraction=0.02,
                  promote_threshold_margin=0.3, use_pheromone=True):
         super().__init__()
-        self.c1 = PheroConv(in_dim, hidden)
-        self.c2 = PheroConv(hidden, out_dim)
         self.dropout = float(dropout)
         self.tau_eps = float(tau_eps)
 
@@ -1422,7 +1428,8 @@ class PheroRewire(nn.Module):
         # `edge_index` (the dataset's static 1-hop graph) is accepted only
         # for interface compatibility with train_one; this model routes
         # through its OWN active_edge_index, which may since have grown
-        # past it via promotion.
+        # past it via promotion. `self.c1`/`self.c2` are set by the
+        # subclass to a PheroConv-compatible layer.
         h = self.c1(x, self.active_edge_index, self.tau).relu()
         h = F.dropout(h, self.dropout, self.training)
         return self.c2(h, self.active_edge_index, self.tau)
@@ -1519,6 +1526,37 @@ class PheroRewire(nn.Module):
             "num_promoted_edges": float(self._num_promoted),
             "num_active_edges": float(self.active_edge_index.size(1)),
         }
+
+
+class PheroRewire(_PheroRewireBase):
+    """Dynamic rewiring on PheroConv's GCN-style (symmetric-normalized,
+    self-loop-anchored) backbone -- see `_PheroRewireBase`. Validated
+    15-seed finding: significantly beats plain PheroGNN on Amazon Photo
+    ($+0.0028$ Macro-F1, $p_{holm}=0.0137$), never significantly worse
+    anywhere else."""
+
+    def __init__(self, in_dim, hidden, out_dim, dropout, edge_index, edge_index_2hop,
+                 **kwargs):
+        super().__init__(dropout, edge_index, edge_index_2hop, **kwargs)
+        self.c1 = PheroConv(in_dim, hidden)
+        self.c2 = PheroConv(hidden, out_dim)
+
+
+class PheroRewireSAGE(_PheroRewireBase):
+    """Dynamic rewiring on PheroConvSAGE's mean-aggregation (separate
+    self/neighbor transform) backbone instead of PheroConv's GCN-style one
+    -- see `_PheroRewireBase`. Tests whether rewiring's one validated gain
+    (Amazon Photo, on the GCN backbone) generalizes to the backbone that
+    already dominates GCN-style aggregation on heterophilic and large
+    graphs on its own (Texas/Wisconsin/Cornell/Amazon Photo/Coauthor CS),
+    i.e. whether rewiring adds something on top of architecture choice
+    rather than being specific to the one backbone it was first tried on."""
+
+    def __init__(self, in_dim, hidden, out_dim, dropout, edge_index, edge_index_2hop,
+                 **kwargs):
+        super().__init__(dropout, edge_index, edge_index_2hop, **kwargs)
+        self.c1 = PheroConvSAGE(in_dim, hidden)
+        self.c2 = PheroConvSAGE(hidden, out_dim)
 
 
 PHEROGNN_V7_VARIANTS = {
@@ -1648,14 +1686,16 @@ def build_model(name, data, cfg):
             use_pheromone=(name != "fagcn_plain"),
         )
 
-    if name == "pherognn_rewire":
+    if name in {"pherognn_rewire", "pherognn_rewire_sage"}:
         rewire_cfg = cfg.get("pheromone_rewire", {})
         candidate_pool = data.edge_index_2hop
         feat_sim = getattr(data, "edge_index_feat_sim", None)
         if feat_sim is not None and feat_sim.size(1) > 0:
             candidate_pool = torch.cat([candidate_pool, feat_sim], dim=1)
-        return PheroRewire(
-            *common,
+        nhop = getattr(data, "edge_index_nhop", None)
+        if nhop is not None and nhop.size(1) > 0:
+            candidate_pool = torch.cat([candidate_pool, nhop], dim=1)
+        rewire_kwargs = dict(
             edge_index=data.edge_index,
             edge_index_2hop=candidate_pool,
             tau0=pheromone_cfg.get("tau0", 1.0),
@@ -1674,6 +1714,8 @@ def build_model(name, data, cfg):
             promote_cap_fraction=rewire_cfg.get("promote_cap_fraction", 0.02),
             promote_threshold_margin=rewire_cfg.get("promote_threshold_margin", 0.3),
         )
+        cls = PheroRewireSAGE if name == "pherognn_rewire_sage" else PheroRewire
+        return cls(*common, **rewire_kwargs)
 
     if name in {"pherognn_gpr", "pherognn_gpr_fastgamma", "gpr_plain"}:
         gpr_cfg = cfg.get("pheromone_gpr", {})
