@@ -8,7 +8,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pherognn.data import load_dataset, set_seed
 from pherognn.models import build_model
-from pherognn.train import train_one, train_select
+from pherognn.train import train_one, train_select, BASELINE_SELECT_FAMILY
 from pherognn.interpretability import edge_table, node_scores, centrality_analysis
 
 
@@ -48,6 +48,9 @@ def main():
                 print(f"Running {tag} on {device}", flush=True)
                 if model_name == "pherognn_select":
                     model, history, result = train_select(build_model, data, cfg)
+                elif model_name == "baseline_select":
+                    model, history, result = train_select(
+                        build_model, data, cfg, family=BASELINE_SELECT_FAMILY)
                 else:
                     model = build_model(model_name, data, cfg).to(device)
                     model, history, result = train_one(model, data, cfg)

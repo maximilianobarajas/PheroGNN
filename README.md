@@ -61,22 +61,28 @@ recent ACO/GNN literature, each toggleable independently on `PheroGNNv7`
   (Texas/Wisconsin/Cornell) and on larger co-purchase/co-authorship graphs
   (Amazon Photo, Coauthor CS) — the persistent-pheromone mechanism alone
   does not fix a GCN-style backbone's structural disadvantage there.
-  PheroSAGE closes that gap (ties GraphSAGE on all 5, $p \geq 0.15$) while
-  giving up some accuracy on the four original citation-style datasets
-  (its mean-aggregation backbone trades away PheroConv's GCN-style prior
-  there, e.g. PubMed $-0.021$, $p=0.0001$) — another dataset-dependent
-  trade-off resolved by `pherognn_select` below.
+  PheroSAGE originally appeared to close that gap while giving up some
+  accuracy on the four citation datasets — **but its pheromone term was
+  later found to be mathematically inert at the time** (see "Honest audit"
+  below): the entire effect was the plain SAGE architecture, not pheromone.
+  Once the normalization bug was fixed and pheromone genuinely started
+  influencing predictions, it turned out to be actively *harmful* relative
+  to plain SAGE on Cora ($-0.032$, $p_{holm}=0.0005$), PubMed ($-0.014$,
+  $p_{holm}=0.0005$), CiteSeer ($-0.016$, $p_{holm}=0.038$), and the
+  synthetic graph ($-0.048$, $p_{holm}=0.038$), with no significant
+  difference on the heterophilic graphs either way. `pherognn_sage` is kept
+  in `PHEROGNN_SELECT_FAMILY` purely as an architecturally-strong,
+  validation-selected candidate, not as evidence pheromone helps SAGE.
 - `pherognn_sage_heuristic`: the same ACO transition-rule heuristic as
   `pherognn_v7_heuristic`, but composed onto `PheroConvSAGE`'s mean
-  aggregation (both the pheromone and the learned heuristic are normalized
-  to mean $\approx 1$ per neighborhood and multiplied, rather than
-  softmax-combined as in the GCN-backbone version) instead of only ever
-  being tried on PheroConv's GCN-style backbone. This is the mechanism that
-  pushed Texas from a tie into a significant win over GraphSAGE in
-  `pherognn_select` (see below) — it was reached by trying the two
-  previously-separate, independently-validated wins (SAGE backbone for
-  heterophily, ACO heuristic for Cora) *composed together*, after two
-  bigger, riskier architecture changes failed (next paragraph).
+  aggregation. The pheromone factor here suffers the **same inertness bug**
+  as `pherognn_sage` (it was always exactly 1.0 regardless of training); the
+  Texas win over GraphSAGE originally attributed to this mechanism in
+  `pherognn_select` was therefore produced entirely by the learned
+  GAT-style attention heuristic, not by any pheromone/ACO effect. The
+  heuristic term itself was never broken and still works as a plain
+  attention mechanism; it should not be described as composing "two
+  pheromone wins."
 
 - `pherognn_gpr` (`PheroGPR`): Generalized-PageRank GNN (Chien et al.,
   ICLR 2021) adapted to the pheromone-weighted graph. Unlike PheroAPPNP's
@@ -90,7 +96,13 @@ recent ACO/GNN literature, each toggleable independently on `PheroGNNv7`
   tried and not adopted), so it did not close the heterophily gap either —
   but unexpectedly, it became our **best-ever Cora result** (0.811, beating
   every prior candidate) and the first mechanism to significantly beat
-  GraphSAGE on **Coauthor CS** (see table below).
+  GraphSAGE on **Coauthor CS** (see table below). PheroGPR's pheromone term
+  is genuinely active (not affected by the inertness bug below); a 15-seed
+  re-audit against plain GPR-GNN found a real but mixed, dataset-dependent
+  effect: it significantly *helps* Amazon Photo (+0.0053, p_holm=0.018) but
+  significantly *hurts* Cora (-0.0087, p_holm=0.034), with no significant
+  effect elsewhere — a real, if modest and two-sided, pheromone
+  contribution on top of this backbone.
 
 Three further architectural ideas were tried and **rejected** after failing
 to beat what was already validated: (i) *PheroSAGEAPPNP* decoupled
@@ -107,14 +119,23 @@ with pheromone-weighted propagation, hoping depth itself was an unexploited
 lever — at 4/8/16/32 layers it never beat plain 2-layer PheroGNN on Cora
 under our fixed (untuned-for-depth) learning rate and weight decay, so the
 benefit GCNII reports elsewhere did not materialize under this training
-recipe; (iii) *PheroH2*, an H2GCN-inspired (Zhu et al., NeurIPS 2020)
-architecture with a strict, separate 2-hop pheromone channel (never mixed
-with the ego embedding, targeting "monophily" on heterophilic graphs) —
-a 5-seed screen on Texas/Wisconsin/Cornell showed no consistent edge over
-PheroSAGE or GraphSAGE, so it was dropped before a full 15-seed run. All
-three classes remain in `pherognn/models.py` (`pherognn_sage_appnp`,
-`pherognn_gcnii`, `pherognn_h2`) as documented negative results, usable
-standalone but not part of `PHEROGNN_SELECT_FAMILY`.
+recipe (this one's pheromone term is genuinely active, not inert — see
+"Honest audit" below — and once re-tested at 15 seeds across all 9 datasets
+it is statistically neutral everywhere relative to plain GCNII, $p_{holm}
+\geq 0.42$ on every dataset); (iii) *PheroH2*, an H2GCN-inspired (Zhu et
+al., NeurIPS 2020) architecture with a strict, separate 2-hop pheromone
+channel (never mixed with the ego embedding, targeting "monophily" on
+heterophilic graphs) — a 5-seed screen on Texas/Wisconsin/Cornell showed no
+consistent edge over PheroSAGE or GraphSAGE, so it was dropped before a
+full 15-seed run. **Its pheromone term was later found to be inert at the
+time of that screen** (same bug as PheroSAGE — see "Honest audit" below);
+once fixed, a full 15-seed/9-dataset re-run showed it is not merely
+inconclusive but significantly *harmful* relative to plain H2 on 6 of 9
+datasets, including a $-0.136$ Macro-F1 drop on Cora ($p_{holm}=0.0005$)
+and $-0.093$ on CiteSeer ($p_{holm}=0.0005$). All three classes remain in
+`pherognn/models.py` (`pherognn_sage_appnp`, `pherognn_gcnii`,
+`pherognn_h2`) as documented negative results, usable standalone but not
+part of `PHEROGNN_SELECT_FAMILY`.
 
 An extensive ablation (`configs/ablation_v7.yaml`, `scripts/sweep_heuristic_beta.py`,
 `scripts/sweep_appnp.py`) across 15 seeds x 4 datasets found no single
@@ -171,9 +192,22 @@ count we could run, not the first promising-looking batch. Wisconsin and
 Cornell are the only two comparisons left as true ties against GraphSAGE
 specifically (p=0.66, p=0.99) — and even there PheroGNN-Select dominates
 plain PheroGNN, GCN, and GAT by 26-35 points of Macro-F1. See
-`scripts/selection_analysis.py` for the reproducible comparison. This is the
-recommended PheroGNN variant going forward, included by default in
-`configs/default.yaml`.
+`scripts/selection_analysis.py` for the reproducible comparison.
+
+> **⚠️ This table predates a since-fixed bug and a since-added fairness
+> control — see "Honest audit" below before citing it.** Two of this
+> family's seven candidates (`pherognn_sage`, `pherognn_sage_heuristic`) had
+> a mathematically inert pheromone term at the time this table was measured
+> (it could not change a single prediction, regardless of training — see
+> below), so part of the margin above reflects those candidates' SAGE
+> architecture and attention heuristic alone, not pheromone. Separately, a
+> pheromone-free validation-selected ensemble of plain architectures
+> (`baseline_select`) was later run as the correct control for "is this
+> ensembling, or pheromone?", and on a fresh 15-seed run **no comparison
+> between PheroGNN-Select and that control survives Holm correction on any
+> of the 9 datasets** (closest: Texas $p_{holm}=0.068$, CiteSeer
+> $p_{holm}=0.082$). The table above is kept for history; it is not the
+> current honest claim.
 
 ### Testing on 5 more datasets
 
@@ -223,6 +257,192 @@ PheroH2 / PheroGPR validation across all 9), `configs/final_gpr.yaml`
 the 45-seed run behind the current default 7-candidate configuration
 validated across all 9 datasets). Run any of them with
 `python scripts/run_experiments.py --config configs/<name>.yaml --no-interpretability`.
+
+## Honest audit: an inert-pheromone bug, what survives after fixing it, and PheroRewire
+
+Everything in this section was found and resolved in one audit pass, after
+the results above had already been reported as final. It is kept because
+it changes what can honestly be claimed about *why* PheroGNN-Select wins
+where it wins, and because the negative/mixed results here are as
+load-bearing to the method's credibility as the positive ones.
+
+### 1. The pheromone is a per-node signal, not a per-edge one — by design, tested
+
+Under the default `credit_hops=1`, every edge pointing into a given node is
+credited by that node's own correctness alone (`_credit_edge_reward`'s
+`hop == 0` branch looks up `current[dst]`), so **all of a node's incoming
+edges always share an identical pheromone value** — verified empirically
+(0/2708 destination nodes had more than one distinct incoming `tau` on a
+trained Cora model). This means the mechanism's real degree of freedom is
+one scalar per node, not a value per edge, despite the "edge-specific
+pathway" framing elsewhere in this document. The credit-assignment loop
+*can* be made to discriminate between a node's individual neighbors by
+setting `credit_hops >= 2` (`lookup = src` instead of `dst` from hop 1
+onward) — this was implemented and tested across 15 seeds x 9 datasets x
+`credit_hops in {1,2,3}` on plain PheroGNN. **Genuine edge-level
+discrimination made results significantly worse**, not better (Coauthor CS
+$p=0.0001$, PubMed $p=0.0067$, Cora $p=0.015$–$0.083$, all favoring
+`credit_hops=1`), so the default stays per-node. This is reported as a
+deliberate, tested design choice, not an oversight.
+
+### 2. A mathematically inert pheromone bug (found, fixed)
+
+Several variants compute `relative_tau = tau / incoming_mean[dst]` where
+`incoming_mean[dst]` is the mean `tau` over a node's incoming edges. Given
+finding 1 above (every incoming edge to a node shares one `tau` value),
+**this ratio is exactly 1.0 for every edge, always, regardless of
+training** — *unless* something else feeds into that mean with a
+different, fixed value. `PheroConv` (plain PheroGNN), `PheroGCNIIConv`, and
+`PheroAPPNP`/`PheroGPR`'s GCN-style propagation all add a self-loop fixed
+at `tau=1`, which breaks the cancellation and gives the mechanism a real
+(if modest) effect. `PheroConvSAGE` (`PheroSAGE`, `PheroSAGE_heuristic`),
+the mean-aggregator behind `PheroH2`, and `PheroFAGConv` (`PheroFAGCN`) do
+**not** add a self-loop, so their `relative_tau` collapsed to exactly 1.0 —
+verified by training a model, confirming `tau` had genuinely diverged
+(e.g. 141 distinct values after a single update), and confirming the
+forward pass was still bit-identical to before the update. **The pheromone
+term in these three variants could not change a single prediction, on any
+dataset, under any amount of training**, as long as `credit_hops=1`. This
+affected two of `PHEROGNN_SELECT_FAMILY`'s seven candidates
+(`pherognn_sage`, `pherognn_sage_heuristic`) and the entire 45-seed
+`pherognn_select` table above was measured while this bug was present.
+
+Fix (`pherognn/models.py`): normalize `relative_tau` against the **global**
+mean of `tau` across the whole graph instead of the local, always-uniform
+per-destination mean. This stays non-degenerate as long as different
+nodes' `tau` values diverge from each other (true after a single update)
+and does not require restructuring the self/neighbor aggregation.
+
+### 3. Once genuinely active, the classic reweighting mechanism is often harmful, not just weak
+
+A controlled re-audit (`configs/final_pheromone_ablation.yaml`, 15 seeds x
+9 datasets, each `X_plain` vs `pherognn_X` pair trained under the identical
+protocol, Holm-corrected within each pair) of every backbone, with the bug
+fixed:
+
+| Backbone | Significant wins | Significant losses |
+|---|---|---|
+| `pherognn` (PheroConv) vs `gcn` | none (15 seeds; the 45-seed Cora win reported above needed 3x the seeds to resolve) | none |
+| `pherognn_sage` vs `sage_plain` | none | CiteSeer (-0.016), Cora (-0.032), PubMed (-0.014), synthetic (-0.048) |
+| `pherognn_h2` vs `h2_plain` | none | Amazon Photo (-0.010), CiteSeer (-0.093), Coauthor CS (-0.006), Cora (-0.136), PubMed (-0.013), synthetic (-0.031) — 6 of 9 datasets |
+| `pherognn_fagcn` vs `fagcn_plain` | none | CiteSeer (-0.011), Cora (-0.025), PubMed (-0.007), synthetic (-0.057) |
+| `pherognn_gcnii` vs `gcnii_plain` | none | none (statistically neutral everywhere, $p_{holm} \geq 0.42$) |
+| `pherognn_appnp` vs `appnp_plain` | Coauthor CS (+0.005, $p_{holm}=0.004$) | none |
+| `pherognn_gpr` vs `gpr_plain` | Amazon Photo (+0.005, $p_{holm}=0.018$) | Cora (-0.009, $p_{holm}=0.034$) |
+
+The pattern: on GCN-style, self-loop-anchored backbones the mechanism is
+small and mixed (occasionally a real win, occasionally a real loss, mostly
+neutral). On mean-aggregation backbones (SAGE, H2, FAGCN) it is **actively
+harmful** once genuinely active, concentrated on the homophilic citation
+graphs — consistent with a noisy, per-node-only training signal competing
+with an already-decent mean aggregator rather than adding useful
+structure.
+
+### 4. The ensembling fairness control
+
+`BASELINE_SELECT_FAMILY` (`pherognn/train.py`) runs the exact same
+validation-only "train several architectures, pick or ensemble the winner"
+procedure as `pherognn_select`, over the *plain*, pheromone-free backbones
+only (`gcn`, `gat`, `graphsage`, and every `X_plain` variant) — the direct
+test of whether `pherognn_select`'s advantage over single architectures is
+just the known, non-novel AutoHEnsGNN-style ensembling effect rather than
+anything pheromone-specific. On a fresh 15-seed run with the bug above
+fixed (`configs/final_select_refix.yaml`), comparing against
+`baseline_select` (`configs/final_toptier.yaml`), Holm-corrected across the
+9 datasets:
+
+| Dataset | baseline_select | pherognn_select | diff | $p_{holm}$ |
+|---|---|---|---|---|
+| Amazon Photo | 0.9457 | 0.9450 | -0.0007 | 1.000 |
+| CiteSeer | 0.6882 | 0.6962 | +0.0080 | 0.082 |
+| Coauthor CS | 0.9323 | 0.9325 | +0.0002 | 1.000 |
+| Cora | 0.8174 | 0.8107 | -0.0068 | 0.723 |
+| Cornell | 0.4986 | 0.4700 | -0.0285 | 1.000 |
+| PubMed | 0.7896 | 0.7963 | +0.0067 | 0.247 |
+| synthetic | 0.9910 | 0.9844 | -0.0066 | 1.000 |
+| Texas | 0.5987 | 0.4845 | -0.1142 | 0.068 |
+| Wisconsin | 0.5827 | 0.5732 | -0.0095 | 1.000 |
+
+**Zero datasets survive Holm correction.** A pure, pheromone-free ensemble
+of literature architectures, validation-selected the same way, is not
+significantly beaten by `pherognn_select` anywhere in this run. Any claim
+that PheroGNN-Select's margin over single baselines is specifically a
+pheromone effect, rather than an ensembling effect, is not supported by
+this data.
+
+### 5. PheroRewire: dynamic, ACO-style graph rewiring
+
+Reweighting existing edges is a capability a fixed-structure ensemble can
+partially emulate by combining different aggregators (section 4). What no
+literature backbone here and no ensemble of them can do is **synthesize a
+new edge**. `PheroRewire` (`pherognn/models.py`) maintains a second "scout"
+pheromone trail over the strict 2-hop candidate pool (`two_hop_edge_index`,
+the same pool `PheroH2` uses), reinforced by a train-label-derived
+reliability signal propagated a few hops through the *active* graph (never
+touching val/test labels — only the model's own predictions plus the same
+train-only reward every other variant uses). Every `promote_every` epochs,
+the highest-pheromone candidates are promoted into the active edge set and
+begin participating in real message passing — ants converging on and
+physically reinforcing a shortcut, not just reweighting the one they
+started on. Checkpointing a model whose structure changes size across
+epochs required one small, generic change to `train_one`: models carrying
+a `dynamic_structure = True` flag are checkpointed by deep-copying the
+whole module at each best epoch instead of `state_dict()`, which would
+otherwise fail on a shape mismatch.
+
+A properly-powered 15-seed run (`configs/final_rewire_full.yaml`) against
+plain `pherognn` (same PheroConv backbone, reweighting only, no rewiring)
+found **one genuine, Holm-significant, never-harmful win**: Amazon Photo
+($+0.0028$ Macro-F1, $p_{holm}=0.0137$). No other dataset reached
+significance in either direction, against either `gcn` or `pherognn` (18
+comparisons total). Diagnostics show substantial, real rewiring activity
+correlates with where it matters: ~19% active-edge growth on Amazon Photo,
+~6% on Coauthor CS, under 5% on every other dataset (and exactly 0 on the
+500-node synthetic graph, which converges before the promotion warmup
+period elapses).
+
+Three follow-up attempts to broaden this result were tried and did **not**
+improve on it:
+- **More aggressive promotion** (`configs/final_rewire_tuned_pilot.yaml`:
+  lower promotion threshold, higher reinforcement rate, 3-hop propagation)
+  roughly tripled the amount of rewiring (e.g. Amazon Photo 44k -> 160k
+  promoted edges) without changing the qualitative picture at 5 seeds —
+  Coauthor CS stayed null, nothing new became significant.
+- **Feature-cosine-similarity candidates** (`feature_similarity_edge_index`
+  in `pherognn/data.py`, `configs/final_rewire_featsim_pilot.yaml`: a
+  second candidate pool of each node's top-10 nearest neighbors in raw
+  feature space, unioned with the 2-hop pool) made results *uniformly
+  worse* across all 9 datasets at 5 seeds, including erasing the Amazon
+  Photo win (+0.0028 -> -0.0022) — connecting nodes that merely look alike
+  in feature space, rather than ones reachable via a meaningful 2-hop
+  structural path, adds noise rather than useful shortcuts. The code is
+  kept (opt-in via `pheromone_rewire.use_feature_candidates`) but not used
+  by default.
+- **Adding `pherognn_rewire` to `PHEROGNN_SELECT_FAMILY`**
+  (`configs/final_select_refix2.yaml`) made `pherognn_select` significantly
+  *worse* than `baseline_select` on Texas ($-0.119$, $p_{holm}=0.048$) — it
+  was never chosen as the single best candidate anywhere, but its weak
+  Texas predictions (macro-F1 ~0.31, well below the SAGE candidates'
+  ~0.60) diluted the validation-selected ensemble average on seeds where
+  averaging beat picking one winner. Reverted; `PHEROGNN_SELECT_FAMILY`
+  stays at its original 7 members, and `pherognn_rewire` is reported as a
+  standalone architecture choice, not folded into the general ensemble.
+
+### Current honest summary
+
+- **Real, defensible, properly-powered pheromone-specific findings**:
+  `pherognn_rewire` beats plain `pherognn` on Amazon Photo (dynamic
+  rewiring, not mere reweighting); `pherognn_appnp` beats plain APPNP on
+  Coauthor CS; `pherognn_gpr` beats plain GPR-GNN on Amazon Photo (and
+  loses on Cora). All three are single-dataset, dataset-dependent effects,
+  consistent with everything else validated in this project.
+  **Credit-hop per-node routing (not per-edge, tested and kept) vs rewiring (which does add genuinely new structure) is the clearest methodological finding: the mechanism that leaves the input graph unchanged is a two-sided coin; the mechanism that lets pheromone synthesize new edges is the only one with a clean, non-redundant win.**
+- **Not supported by the evidence**: that PheroGNN-Select's margin over
+  single architectures is specifically a pheromone effect rather than an
+  ensembling effect (section 4); that reweighting alone reliably helps
+  mean-aggregation backbones (section 3 — it is often actively harmful);
+  that PheroSAGE / PheroSAGE-heuristic's prior heterophily results were a
+  pheromone effect (section 2 — they were architecture/attention only).
 
 ## Elliptic (optional)
 

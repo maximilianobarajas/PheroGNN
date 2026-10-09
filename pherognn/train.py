@@ -12,9 +12,9 @@ from sklearn.metrics import (
     precision_recall_fscore_support,
     roc_auc_score,
 )
-from .models import PheroGNN, PheroGNNv7, PheroAPPNP, PheroSAGE, PheroSAGEAPPNP, PheroGCNII, PheroH2, PheroGPR, PheroEnsemble
+from .models import PheroGNN, PheroGNNv7, PheroAPPNP, PheroSAGE, PheroSAGEAPPNP, PheroGCNII, PheroH2, PheroGPR, PheroFAGCN, PheroRewire, PheroEnsemble
 
-PHERO_MODELS = (PheroGNN, PheroGNNv7, PheroAPPNP, PheroSAGE, PheroSAGEAPPNP, PheroGCNII, PheroH2, PheroGPR)
+PHERO_MODELS = (PheroGNN, PheroGNNv7, PheroAPPNP, PheroSAGE, PheroSAGEAPPNP, PheroGCNII, PheroH2, PheroGPR, PheroFAGCN, PheroRewire)
 
 
 def metrics(logits, y, mask, num_classes):
@@ -57,6 +57,12 @@ def train_one(model, data, cfg):
         optimizer = torch.optim.Adam(model.param_groups(base_lr), weight_decay=weight_decay)
     else:
         optimizer = torch.optim.Adam(model.parameters(), lr=base_lr, weight_decay=weight_decay)
+
+    # PheroRewire's active_edge_index/tau change SIZE across epochs as
+    # candidates get promoted, so restoring the best epoch via
+    # load_state_dict would fail on a shape mismatch between that epoch's
+    # edge count and the final one's -- deep-copy the whole module instead.
+    dynamic_structure = getattr(model, "dynamic_structure", False)
 
     best_score = -np.inf
     best_state = None
@@ -104,7 +110,7 @@ def train_one(model, data, cfg):
         score = validation[experiment_cfg["selection_metric"]]
         if np.isfinite(score) and score > best_score:
             best_score = score
-            best_state = deepcopy(model.state_dict())
+            best_state = deepcopy(model) if dynamic_structure else deepcopy(model.state_dict())
             best_epoch = epoch
             stale = 0
         else:
@@ -113,7 +119,10 @@ def train_one(model, data, cfg):
         if stale >= experiment_cfg["patience"]:
             break
 
-    model.load_state_dict(best_state)
+    if dynamic_structure:
+        model = best_state
+    else:
+        model.load_state_dict(best_state)
     model.eval()
     with torch.no_grad():
         final_logits = model(data.x, data.edge_index)
@@ -147,9 +156,40 @@ def train_one(model, data, cfg):
 # variant loses to GraphSAGE by a wide, significant margin. This is exactly
 # the kind of dataset-dependent trade-off this selector is designed to
 # resolve using only validation, never test, labels.
+# An inert-pheromone bug fix (PheroConvSAGE, PheroFAGConv and PheroH2's
+# mean-aggregator all normalized relative_tau against a per-destination
+# mean that, under the default credit_hops=1, is mathematically
+# guaranteed to equal 1.0 -- i.e. the pheromone factor was a no-op there
+# regardless of training) showed the fixed, genuinely-active reweighting
+# mechanism is NET HARMFUL for several backbones on several datasets, not
+# merely weak. pherognn_rewire (dynamic ACO-style graph rewiring rather
+# than mere edge reweighting) is the only new mechanism that showed a
+# real, Holm-significant, never-harmful gain over plain PheroConv --
+# but ONLY on Amazon Photo, and standalone: adding it to THIS family was
+# tried and reverted after it made pherognn_select significantly WORSE
+# than baseline_select on Texas (p_holm=0.048) -- it was never chosen as
+# the single best candidate anywhere, but its weak Texas predictions
+# (macro_f1 ~0.31 there, well below the SAGE candidates' ~0.60) diluted
+# the validation-selected ensemble-average on the seeds where averaging
+# beat picking one winner. See paper/experimental_section.tex for the
+# full, honest accounting of what was tried and what did not survive.
 PHEROGNN_SELECT_FAMILY = [
     "pherognn", "pherognn_v7_heuristic_hetero", "pherognn_v7_dropedge",
     "pherognn_appnp", "pherognn_sage", "pherognn_sage_heuristic", "pherognn_gpr",
+]
+
+# Fairness control for the headline comparison: the exact same validation-only
+# "train several architectures, pick/ensemble the winner" procedure as
+# PheroGNN-Select, applied to the *plain* (pheromone-free, use_pheromone=False)
+# literature backbones only -- GCN, GAT, GraphSAGE plus every backbone we
+# otherwise augment with persistent pheromone. If PheroGNN-Select's advantage
+# over single architectures were really just "ensembling helps" (a known,
+# non-novel AutoML/ensemble-selection effect -- see AutoHEnsGNN, KDD Cup 2020),
+# this control should already capture most of the gain. Any remaining gap is
+# attributable to the pheromone mechanism specifically, not to ensembling.
+BASELINE_SELECT_FAMILY = [
+    "gcn", "gat", "graphsage", "sage_plain", "appnp_plain",
+    "gcnii_plain", "gpr_plain", "h2_plain", "fagcn_plain",
 ]
 
 

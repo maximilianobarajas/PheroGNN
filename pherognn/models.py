@@ -135,7 +135,14 @@ class PheroGNN(nn.Module):
             current = reward_node
             total_edge_reward = torch.zeros_like(self.tau)
             for hop in range(max(1, self.credit_hops)):
-                total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[dst]
+                # hop 0 credits the edge by its destination's own correctness;
+                # hop>=1 switches to the SOURCE's accumulated reward so edges
+                # sharing a destination are no longer forced identical -- without
+                # this, every incoming edge to a node gets exactly the same credit
+                # (reward depends only on dst), so the trail could never actually
+                # discriminate between a node's different neighbors.
+                lookup = dst if hop == 0 else src
+                total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[lookup]
                 if hop + 1 < self.credit_hops:
                     current = scatter(current[dst], src, dim=0, dim_size=num_nodes, reduce="mean")
             self.tau.add_(self.reinforcement_rate * total_edge_reward)
@@ -316,7 +323,14 @@ class PheroGNNv7(nn.Module):
         current = reward_node
         total_edge_reward = torch.zeros_like(like)
         for hop in range(max(1, self.credit_hops)):
-            total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[dst]
+            # hop 0 credits the edge by its destination's own correctness;
+            # hop>=1 switches to the SOURCE's accumulated reward so edges
+            # sharing a destination are no longer forced identical -- without
+            # this, every incoming edge to a node gets exactly the same credit
+            # (reward depends only on dst), so the trail could never actually
+            # discriminate between a node's different neighbors.
+            lookup = dst if hop == 0 else src
+            total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[lookup]
             if hop + 1 < self.credit_hops:
                 current = scatter(current[dst], src, dim=0, dim_size=num_nodes, reduce="mean")
         return total_edge_reward
@@ -406,12 +420,23 @@ class PheroConvSAGE(MessagePassing):
         num_nodes = x.size(0)
         src, dst = edge_index
 
-        incoming_sum = scatter(tau, dst, dim=0, dim_size=num_nodes, reduce="sum")
+        # NOTE: normalizing against the PER-DESTINATION incoming mean is a
+        # mathematical no-op here -- under the default credit_hops=1, every
+        # edge sharing a destination is forced to an identical tau (see
+        # update_pheromones' credit-assignment loop), so incoming_mean[dst]
+        # equals that shared value exactly and relative_tau collapses to 1.0
+        # for every edge, always, regardless of training (verified: a model
+        # whose tau has genuinely diverged after an update still produces a
+        # bit-identical forward pass). PheroConv avoids this because its
+        # GCN-style aggregation adds a self-loop fixed at tau=1, which breaks
+        # the cancellation; mean-aggregation here has no such anchor. Fix:
+        # normalize against the GLOBAL mean of tau instead, which stays
+        # non-degenerate as long as different nodes' tau values diverge from
+        # each other (confirmed empirically after a single update).
         incoming_count = scatter(
             torch.ones_like(tau), dst, dim=0, dim_size=num_nodes, reduce="sum"
         ).clamp_min(1.0)
-        incoming_mean = (incoming_sum / incoming_count).clamp_min(self.tau_eps)
-        relative_tau = tau / incoming_mean[dst]
+        relative_tau = tau / tau.mean().clamp_min(self.tau_eps)
 
         if self.use_heuristic:
             # ACO-style tau^1 * eta^beta combination (as in PheroConvV2's
@@ -439,7 +464,7 @@ class PheroSAGE(nn.Module):
                  tau0=1.0, tau_min=0.05, tau_max=5.0,
                  evaporation_rate=0.08, reinforcement_rate=0.35,
                  credit_hops=1, credit_decay=0.5,
-                 use_heuristic=False, beta=0.5):
+                 use_heuristic=False, beta=0.5, use_pheromone=True):
         super().__init__()
         self.c1 = PheroConvSAGE(in_dim, hidden, use_heuristic, beta)
         self.c2 = PheroConvSAGE(hidden, out_dim, use_heuristic, beta)
@@ -452,6 +477,11 @@ class PheroSAGE(nn.Module):
         self.reinforcement_rate = float(reinforcement_rate)
         self.credit_hops = int(credit_hops)
         self.credit_decay = float(credit_decay)
+        # When False, tau stays frozen at tau0 (=1.0) forever: the model
+        # degenerates exactly to the plain literature architecture (SAGE),
+        # giving a same-protocol, pheromone-free control for the ablation
+        # "does persistent pheromone help this backbone, all else equal?"
+        self.use_pheromone = bool(use_pheromone)
 
         self.register_buffer("tau", torch.full((num_edges,), self.tau0))
 
@@ -465,6 +495,8 @@ class PheroSAGE(nn.Module):
 
     @torch.no_grad()
     def update_pheromones(self, logits, y, train_mask, edge_index):
+        if not self.use_pheromone:
+            return
         if self.evaporation_rate > 0:
             self.tau.mul_(1.0 - self.evaporation_rate).add_(self.evaporation_rate * self.tau0)
 
@@ -480,7 +512,14 @@ class PheroSAGE(nn.Module):
             current = reward_node
             total_edge_reward = torch.zeros_like(self.tau)
             for hop in range(max(1, self.credit_hops)):
-                total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[dst]
+                # hop 0 credits the edge by its destination's own correctness;
+                # hop>=1 switches to the SOURCE's accumulated reward so edges
+                # sharing a destination are no longer forced identical -- without
+                # this, every incoming edge to a node gets exactly the same credit
+                # (reward depends only on dst), so the trail could never actually
+                # discriminate between a node's different neighbors.
+                lookup = dst if hop == 0 else src
+                total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[lookup]
                 if hop + 1 < self.credit_hops:
                     current = scatter(current[dst], src, dim=0, dim_size=num_nodes, reduce="mean")
             self.tau.add_(self.reinforcement_rate * total_edge_reward)
@@ -513,7 +552,7 @@ class PheroAPPNP(nn.Module):
                  tau0=1.0, tau_min=0.05, tau_max=5.0,
                  evaporation_rate=0.08, reinforcement_rate=0.35,
                  credit_hops=1, credit_decay=0.5,
-                 K=10, appnp_alpha=0.1, tau_eps=1e-8):
+                 K=10, appnp_alpha=0.1, tau_eps=1e-8, use_pheromone=True):
         super().__init__()
         self.lin1 = nn.Linear(in_dim, hidden)
         self.lin2 = nn.Linear(hidden, out_dim)
@@ -528,6 +567,8 @@ class PheroAPPNP(nn.Module):
         self.reinforcement_rate = float(reinforcement_rate)
         self.credit_hops = int(credit_hops)
         self.credit_decay = float(credit_decay)
+        # see PheroSAGE: False freezes tau at 1.0, degenerating to plain APPNP.
+        self.use_pheromone = bool(use_pheromone)
         self.tau_eps = float(tau_eps)
 
         self.register_buffer("tau", torch.full((num_edges,), self.tau0))
@@ -544,6 +585,8 @@ class PheroAPPNP(nn.Module):
 
     @torch.no_grad()
     def update_pheromones(self, logits, y, train_mask, edge_index):
+        if not self.use_pheromone:
+            return
         if self.evaporation_rate > 0:
             self.tau.mul_(1.0 - self.evaporation_rate).add_(self.evaporation_rate * self.tau0)
 
@@ -559,7 +602,14 @@ class PheroAPPNP(nn.Module):
             current = reward_node
             total_edge_reward = torch.zeros_like(self.tau)
             for hop in range(max(1, self.credit_hops)):
-                total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[dst]
+                # hop 0 credits the edge by its destination's own correctness;
+                # hop>=1 switches to the SOURCE's accumulated reward so edges
+                # sharing a destination are no longer forced identical -- without
+                # this, every incoming edge to a node gets exactly the same credit
+                # (reward depends only on dst), so the trail could never actually
+                # discriminate between a node's different neighbors.
+                lookup = dst if hop == 0 else src
+                total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[lookup]
                 if hop + 1 < self.credit_hops:
                     current = scatter(current[dst], src, dim=0, dim_size=num_nodes, reduce="mean")
             self.tau.add_(self.reinforcement_rate * total_edge_reward)
@@ -687,7 +737,14 @@ class PheroSAGEAPPNP(nn.Module):
             current = reward_node
             total_edge_reward = torch.zeros_like(self.tau)
             for hop in range(max(1, self.credit_hops)):
-                total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[dst]
+                # hop 0 credits the edge by its destination's own correctness;
+                # hop>=1 switches to the SOURCE's accumulated reward so edges
+                # sharing a destination are no longer forced identical -- without
+                # this, every incoming edge to a node gets exactly the same credit
+                # (reward depends only on dst), so the trail could never actually
+                # discriminate between a node's different neighbors.
+                lookup = dst if hop == 0 else src
+                total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[lookup]
                 if hop + 1 < self.credit_hops:
                     current = scatter(current[dst], src, dim=0, dim_size=num_nodes, reduce="mean")
             self.tau.add_(self.reinforcement_rate * total_edge_reward)
@@ -766,7 +823,8 @@ class PheroGCNII(nn.Module):
                  tau0=1.0, tau_min=0.05, tau_max=5.0,
                  evaporation_rate=0.08, reinforcement_rate=0.35,
                  credit_hops=1, credit_decay=0.5,
-                 num_layers=16, gcnii_alpha=0.1, gcnii_lambda=0.5, tau_eps=1e-8):
+                 num_layers=16, gcnii_alpha=0.1, gcnii_lambda=0.5, tau_eps=1e-8,
+                 use_pheromone=True):
         super().__init__()
         self.lin_in = nn.Linear(in_dim, hidden)
         self.lin_out = nn.Linear(hidden, out_dim)
@@ -783,6 +841,8 @@ class PheroGCNII(nn.Module):
         self.reinforcement_rate = float(reinforcement_rate)
         self.credit_hops = int(credit_hops)
         self.credit_decay = float(credit_decay)
+        # see PheroSAGE: False freezes tau at 1.0, degenerating to plain GCNII.
+        self.use_pheromone = bool(use_pheromone)
 
         self.register_buffer("tau", torch.full((num_edges,), self.tau0))
 
@@ -801,6 +861,8 @@ class PheroGCNII(nn.Module):
 
     @torch.no_grad()
     def update_pheromones(self, logits, y, train_mask, edge_index):
+        if not self.use_pheromone:
+            return
         if self.evaporation_rate > 0:
             self.tau.mul_(1.0 - self.evaporation_rate).add_(self.evaporation_rate * self.tau0)
 
@@ -816,7 +878,14 @@ class PheroGCNII(nn.Module):
             current = reward_node
             total_edge_reward = torch.zeros_like(self.tau)
             for hop in range(max(1, self.credit_hops)):
-                total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[dst]
+                # hop 0 credits the edge by its destination's own correctness;
+                # hop>=1 switches to the SOURCE's accumulated reward so edges
+                # sharing a destination are no longer forced identical -- without
+                # this, every incoming edge to a node gets exactly the same credit
+                # (reward depends only on dst), so the trail could never actually
+                # discriminate between a node's different neighbors.
+                lookup = dst if hop == 0 else src
+                total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[lookup]
                 if hop + 1 < self.credit_hops:
                     current = scatter(current[dst], src, dim=0, dim_size=num_nodes, reduce="mean")
             self.tau.add_(self.reinforcement_rate * total_edge_reward)
@@ -840,12 +909,11 @@ def _mean_aggregate(x, edge_index, tau, num_nodes, tau_eps=1e-8):
     if edge_index.size(1) == 0:
         return torch.zeros(num_nodes, x.size(-1), device=x.device, dtype=x.dtype)
     src, dst = edge_index
-    incoming_sum = scatter(tau, dst, dim=0, dim_size=num_nodes, reduce="sum")
-    incoming_count = scatter(
-        torch.ones_like(tau), dst, dim=0, dim_size=num_nodes, reduce="sum"
-    ).clamp_min(1.0)
-    incoming_mean = (incoming_sum / incoming_count).clamp_min(tau_eps)
-    relative_tau = tau / incoming_mean[dst]
+    # See PheroConvSAGE.forward: per-destination normalization is a no-op
+    # under credit_hops=1 for a self-loop-free mean aggregator (verified
+    # empirically for PheroH2 the same way). Normalize against the global
+    # mean of tau instead, which stays non-degenerate across nodes.
+    relative_tau = tau / tau.mean().clamp_min(tau_eps)
     msg = x[src] * relative_tau.view(-1, 1)
     return scatter(msg, dst, dim=0, dim_size=num_nodes, reduce="mean")
 
@@ -883,6 +951,174 @@ def _gcn_aggregate(x, edge_index, tau, num_nodes, tau_eps=1e-8):
     return scatter(msg, dst, dim=0, dim_size=num_nodes, reduce="sum")
 
 
+class FAGConv(MessagePassing):
+    """One FAGCN layer (Bo et al., AAAI 2021, "Beyond Low-frequency
+    Information in Graph Convolutional Networks"): a learned, *signed*
+    edge coefficient alpha_ij = tanh(g^T [h_i || h_j]) lets the layer act as
+    a high-pass filter (negative alpha) where that helps -- e.g. on
+    heterophilic graphs -- without changing which edges exist. Self
+    information is carried by a fixed-epsilon residual to the layer's own
+    input rather than a self-loop. No pheromone: this is the literature
+    baseline, trained under the exact same protocol as every other model
+    here, so it is directly (not just by-citation) comparable."""
+
+    def __init__(self, dim, eps=0.3):
+        super().__init__(aggr="add", node_dim=0)
+        self.att = nn.Linear(2 * dim, 1, bias=False)
+        self.eps = float(eps)
+
+    def forward(self, x, x0, edge_index):
+        num_nodes = x.size(0)
+        src, dst = edge_index
+        degree = scatter(
+            torch.ones(src.size(0), device=x.device, dtype=x.dtype), dst,
+            dim=0, dim_size=num_nodes, reduce="sum",
+        ).clamp_min(1.0)
+        degree_inv_sqrt = degree.pow(-0.5)
+        norm = degree_inv_sqrt[src] * degree_inv_sqrt[dst]
+        alpha = torch.tanh(self.att(torch.cat([x[src], x[dst]], dim=-1)).squeeze(-1))
+        edge_weight = alpha * norm
+        out = self.propagate(edge_index, x=x, edge_weight=edge_weight)
+        return self.eps * x0 + out
+
+    def message(self, x_j, edge_weight):
+        return edge_weight.view(-1, 1) * x_j
+
+
+class FAGCN(nn.Module):
+    def __init__(self, in_dim, hidden, out_dim, dropout, num_layers=2, eps=0.3):
+        super().__init__()
+        self.lin_in = nn.Linear(in_dim, hidden)
+        self.lin_out = nn.Linear(hidden, out_dim)
+        self.dropout = float(dropout)
+        self.convs = nn.ModuleList([FAGConv(hidden, eps) for _ in range(int(num_layers))])
+
+    def forward(self, x, edge_index):
+        x = F.dropout(x, self.dropout, self.training)
+        x = F.relu(self.lin_in(x))
+        x = F.dropout(x, self.dropout, self.training)
+        x0 = x
+        for conv in self.convs:
+            x = conv(x, x0, edge_index)
+        return self.lin_out(x)
+
+
+class PheroFAGConv(MessagePassing):
+    """FAGConv's learned signed attention, multiplied by the relative
+    persistent pheromone trail. FAGCN's alpha is recomputed fresh from
+    features on every forward call (no memory across epochs); the pheromone
+    factor is the thing that persists and evaporates/reinforces across
+    training, so this tests whether *persistent memory* adds anything on
+    top of an already-adaptive, sign-capable, per-epoch-recomputed edge
+    coefficient -- the most direct possible test of the pheromone
+    mechanism's marginal value, since FAGCN is already explicitly designed
+    to handle heterophily (unlike the GCN/SAGE/APPNP/GPR backbones)."""
+
+    def __init__(self, dim, eps=0.3, tau_eps=1e-8):
+        super().__init__(aggr="add", node_dim=0)
+        self.att = nn.Linear(2 * dim, 1, bias=False)
+        self.eps = float(eps)
+        self.tau_eps = float(tau_eps)
+
+    def forward(self, x, x0, edge_index, tau):
+        num_nodes = x.size(0)
+        src, dst = edge_index
+        degree = scatter(
+            torch.ones_like(tau), dst, dim=0, dim_size=num_nodes, reduce="sum"
+        ).clamp_min(1.0)
+        degree_inv_sqrt = degree.pow(-0.5)
+        norm = degree_inv_sqrt[src] * degree_inv_sqrt[dst]
+        alpha = torch.tanh(self.att(torch.cat([x[src], x[dst]], dim=-1)).squeeze(-1))
+
+        # See PheroConvSAGE.forward: FAGConv has no self-loop to anchor
+        # against, so per-destination normalization collapses to 1.0 exactly
+        # under credit_hops=1 (verified empirically: pherognn_fagcn was
+        # bit-identical to fagcn_plain on every seed). Global-mean
+        # normalization keeps it non-degenerate.
+        relative_tau = tau / tau.mean().clamp_min(self.tau_eps)
+
+        edge_weight = alpha * norm * relative_tau
+        out = self.propagate(edge_index, x=x, edge_weight=edge_weight)
+        return self.eps * x0 + out
+
+    def message(self, x_j, edge_weight):
+        return edge_weight.view(-1, 1) * x_j
+
+
+class PheroFAGCN(nn.Module):
+    def __init__(self, in_dim, hidden, out_dim, dropout, num_edges,
+                 tau0=1.0, tau_min=0.05, tau_max=5.0,
+                 evaporation_rate=0.08, reinforcement_rate=0.35,
+                 credit_hops=1, credit_decay=0.5,
+                 num_layers=2, fagcn_eps=0.3, tau_eps=1e-8, use_pheromone=True):
+        super().__init__()
+        self.lin_in = nn.Linear(in_dim, hidden)
+        self.lin_out = nn.Linear(hidden, out_dim)
+        self.dropout = float(dropout)
+        self.convs = nn.ModuleList([
+            PheroFAGConv(hidden, fagcn_eps, tau_eps) for _ in range(int(num_layers))
+        ])
+
+        self.tau0 = float(tau0)
+        self.tau_min = float(tau_min)
+        self.tau_max = float(tau_max)
+        self.evaporation_rate = float(evaporation_rate)
+        self.reinforcement_rate = float(reinforcement_rate)
+        self.credit_hops = int(credit_hops)
+        self.credit_decay = float(credit_decay)
+        self.use_pheromone = bool(use_pheromone)
+
+        self.register_buffer("tau", torch.full((num_edges,), self.tau0))
+
+    def effective_tau(self):
+        return self.tau
+
+    def forward(self, x, edge_index):
+        x = F.dropout(x, self.dropout, self.training)
+        x = F.relu(self.lin_in(x))
+        x = F.dropout(x, self.dropout, self.training)
+        x0 = x
+        for conv in self.convs:
+            x = conv(x, x0, edge_index, self.tau)
+        return self.lin_out(x)
+
+    @torch.no_grad()
+    def update_pheromones(self, logits, y, train_mask, edge_index):
+        if not self.use_pheromone:
+            return
+        if self.evaporation_rate > 0:
+            self.tau.mul_(1.0 - self.evaporation_rate).add_(self.evaporation_rate * self.tau0)
+
+        if self.reinforcement_rate > 0:
+            probs = torch.softmax(logits, dim=-1)
+            safe_y = y.clamp_min(0)
+            true_prob = probs.gather(1, safe_y.unsqueeze(1)).squeeze(1)
+            reward_node = torch.zeros(logits.size(0), device=logits.device, dtype=self.tau.dtype)
+            reward_node[train_mask] = 2.0 * true_prob[train_mask] - 1.0
+
+            src, dst = edge_index[0], edge_index[1]
+            num_nodes = logits.size(0)
+            current = reward_node
+            total_edge_reward = torch.zeros_like(self.tau)
+            for hop in range(max(1, self.credit_hops)):
+                lookup = dst if hop == 0 else src
+                total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[lookup]
+                if hop + 1 < self.credit_hops:
+                    current = scatter(current[dst], src, dim=0, dim_size=num_nodes, reduce="mean")
+            self.tau.add_(self.reinforcement_rate * total_edge_reward)
+
+        self.tau.clamp_(self.tau_min, self.tau_max)
+
+    def pheromone_statistics(self) -> Dict[str, float]:
+        tau = self.tau.detach()
+        return {
+            "tau_mean": tau.mean().item(),
+            "tau_std": tau.std(unbiased=False).item(),
+            "tau_min": tau.min().item(),
+            "tau_max": tau.max().item(),
+        }
+
+
 class PheroGPR(nn.Module):
     """Generalized-PageRank GNN (Chien et al., ICLR 2021, "GPR-GNN"),
     adapted to propagate through the persistent-pheromone-weighted graph.
@@ -901,9 +1137,12 @@ class PheroGPR(nn.Module):
                  tau0=1.0, tau_min=0.05, tau_max=5.0,
                  evaporation_rate=0.08, reinforcement_rate=0.35,
                  credit_hops=1, credit_decay=0.5,
-                 K=10, gpr_alpha=0.1, gamma_lr_mult=1.0, tau_eps=1e-8):
+                 K=10, gpr_alpha=0.1, gamma_lr_mult=1.0, tau_eps=1e-8,
+                 use_pheromone=True):
         super().__init__()
         self.gamma_lr_mult = float(gamma_lr_mult)
+        # see PheroSAGE: False freezes tau at 1.0, degenerating to plain GPR-GNN.
+        self.use_pheromone = bool(use_pheromone)
         self.lin1 = nn.Linear(in_dim, hidden)
         self.lin2 = nn.Linear(hidden, out_dim)
         self.dropout = float(dropout)
@@ -953,6 +1192,8 @@ class PheroGPR(nn.Module):
 
     @torch.no_grad()
     def update_pheromones(self, logits, y, train_mask, edge_index):
+        if not self.use_pheromone:
+            return
         if self.evaporation_rate > 0:
             self.tau.mul_(1.0 - self.evaporation_rate).add_(self.evaporation_rate * self.tau0)
 
@@ -968,7 +1209,14 @@ class PheroGPR(nn.Module):
             current = reward_node
             total_edge_reward = torch.zeros_like(self.tau)
             for hop in range(max(1, self.credit_hops)):
-                total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[dst]
+                # hop 0 credits the edge by its destination's own correctness;
+                # hop>=1 switches to the SOURCE's accumulated reward so edges
+                # sharing a destination are no longer forced identical -- without
+                # this, every incoming edge to a node gets exactly the same credit
+                # (reward depends only on dst), so the trail could never actually
+                # discriminate between a node's different neighbors.
+                lookup = dst if hop == 0 else src
+                total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[lookup]
                 if hop + 1 < self.credit_hops:
                     current = scatter(current[dst], src, dim=0, dim_size=num_nodes, reduce="mean")
             self.tau.add_(self.reinforcement_rate * total_edge_reward)
@@ -1009,7 +1257,7 @@ class PheroH2(nn.Module):
                  edge_index_2hop,
                  tau0=1.0, tau_min=0.05, tau_max=5.0,
                  evaporation_rate=0.08, reinforcement_rate=0.35,
-                 credit_hops=1, credit_decay=0.5, tau_eps=1e-8):
+                 credit_hops=1, credit_decay=0.5, tau_eps=1e-8, use_pheromone=True):
         super().__init__()
         self.lin_ego = nn.Linear(in_dim, hidden)
         self.lin_1hop = nn.Linear(in_dim, hidden)
@@ -1025,6 +1273,9 @@ class PheroH2(nn.Module):
         self.reinforcement_rate = float(reinforcement_rate)
         self.credit_hops = int(credit_hops)
         self.credit_decay = float(credit_decay)
+        # see PheroSAGE: False freezes both trails at 1.0, degenerating to
+        # plain H2GCN-lite (unweighted mean aggregation on each channel).
+        self.use_pheromone = bool(use_pheromone)
 
         self.register_buffer("edge_index_2hop", edge_index_2hop)
         self.register_buffer("tau_1hop", torch.full((num_edges,), self.tau0))
@@ -1051,7 +1302,14 @@ class PheroH2(nn.Module):
             current = reward_node
             total_edge_reward = torch.zeros_like(tau)
             for hop in range(max(1, self.credit_hops)):
-                total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[dst]
+                # hop 0 credits the edge by its destination's own correctness;
+                # hop>=1 switches to the SOURCE's accumulated reward so edges
+                # sharing a destination are no longer forced identical -- without
+                # this, every incoming edge to a node gets exactly the same credit
+                # (reward depends only on dst), so the trail could never actually
+                # discriminate between a node's different neighbors.
+                lookup = dst if hop == 0 else src
+                total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[lookup]
                 if hop + 1 < self.credit_hops:
                     current = scatter(current[dst], src, dim=0, dim_size=num_nodes, reduce="mean")
             tau.add_(self.reinforcement_rate * total_edge_reward)
@@ -1059,6 +1317,8 @@ class PheroH2(nn.Module):
 
     @torch.no_grad()
     def update_pheromones(self, logits, y, train_mask, edge_index):
+        if not self.use_pheromone:
+            return
         probs = torch.softmax(logits, dim=-1)
         safe_y = y.clamp_min(0)
         true_prob = probs.gather(1, safe_y.unsqueeze(1)).squeeze(1)
@@ -1077,6 +1337,187 @@ class PheroH2(nn.Module):
             "tau_min": tau.min().item(),
             "tau_max": tau.max().item(),
             "tau_2hop_mean": tau2.mean().item(),
+        }
+
+
+class PheroRewire(nn.Module):
+    """ACO-guided dynamic graph rewiring. Every other PheroGNN variant only
+    re-weights edges that already exist in the input graph -- a capability
+    a plain ensemble of fixed-structure literature architectures can partly
+    emulate (confirmed this session: PheroGNN-Select's advantage over a
+    pheromone-free validation-selected ensemble of the same backbones was
+    only significant on 3/8 datasets). This mechanism instead maintains a
+    second "scout" pheromone trail over the strict 2-hop candidate pool
+    (pairs reachable in exactly two hops that are not already 1-hop
+    neighbors -- the same pool PheroH2 uses) and reinforces it with a
+    train-label-derived reliability signal propagated a few hops through
+    the *active* graph (never touching val/test labels, only the model's
+    own predictions plus the same train-only reward_node every other
+    variant already uses). A candidate edge accumulates pheromone when it
+    would connect two regions of the graph the model is already confident
+    and class-consistent about. Periodically the strongest scouted
+    candidates are PROMOTED into the active edge set and begin participating
+    in real message passing -- the actual ACO phenomenon of ants converging
+    on and physically reinforcing a shortcut path, not just re-weighting the
+    one they started on. No literature backbone here (GCN/GAT/SAGE/APPNP/
+    GCNII/GPR-GNN/FAGCN all only ever see the original edge_index) and no
+    validation-only ensemble over them can synthesize a new edge, so a
+    genuine gain here cannot be explained away the way part of the rest of
+    the family's gains were.
+    """
+
+    # train_one() checkpoints by deep-copying the whole module instead of
+    # state_dict() for any model carrying this flag: active_edge_index/tau
+    # change SIZE across epochs as candidates get promoted, so restoring the
+    # best epoch via load_state_dict would fail on a shape mismatch between
+    # that epoch's edge count and the final one's.
+    dynamic_structure = True
+
+    def __init__(self, in_dim, hidden, out_dim, dropout, edge_index, edge_index_2hop,
+                 tau0=1.0, tau_min=0.05, tau_max=5.0,
+                 evaporation_rate=0.08, reinforcement_rate=0.35,
+                 credit_hops=1, credit_decay=0.5, tau_eps=1e-8,
+                 candidate_tau0=0.05, candidate_evaporation_rate=0.15,
+                 candidate_reinforcement_rate=0.5, candidate_propagation_hops=2,
+                 promote_every=25, promote_warmup=30, promote_cap_fraction=0.02,
+                 promote_threshold_margin=0.3, use_pheromone=True):
+        super().__init__()
+        self.c1 = PheroConv(in_dim, hidden)
+        self.c2 = PheroConv(hidden, out_dim)
+        self.dropout = float(dropout)
+        self.tau_eps = float(tau_eps)
+
+        self.tau0 = float(tau0)
+        self.tau_min = float(tau_min)
+        self.tau_max = float(tau_max)
+        self.evaporation_rate = float(evaporation_rate)
+        self.reinforcement_rate = float(reinforcement_rate)
+        self.credit_hops = int(credit_hops)
+        self.credit_decay = float(credit_decay)
+        # False: tau stays frozen at 1.0 and update_pheromones returns before
+        # ever touching the candidate trail, so no promotion ever happens --
+        # degenerates exactly to a plain, static-graph PheroConv network.
+        self.use_pheromone = bool(use_pheromone)
+
+        self.candidate_tau0 = float(candidate_tau0)
+        self.candidate_evaporation_rate = float(candidate_evaporation_rate)
+        self.candidate_reinforcement_rate = float(candidate_reinforcement_rate)
+        self.candidate_propagation_hops = int(candidate_propagation_hops)
+        self.promote_every = int(promote_every)
+        self.promote_warmup = int(promote_warmup)
+        self.promote_cap_fraction = float(promote_cap_fraction)
+        self.promote_threshold = self.candidate_tau0 + float(promote_threshold_margin)
+
+        self.register_buffer("active_edge_index", edge_index.clone())
+        self.register_buffer("tau", torch.full((edge_index.size(1),), self.tau0))
+        self.register_buffer("candidate_edge_index", edge_index_2hop.clone())
+        self.register_buffer("tau_candidate", torch.full((edge_index_2hop.size(1),), self.candidate_tau0))
+        self._epoch = 0
+        self._num_promoted = 0
+
+    def effective_tau(self):
+        return self.tau
+
+    def forward(self, x, edge_index):
+        # `edge_index` (the dataset's static 1-hop graph) is accepted only
+        # for interface compatibility with train_one; this model routes
+        # through its OWN active_edge_index, which may since have grown
+        # past it via promotion.
+        h = self.c1(x, self.active_edge_index, self.tau).relu()
+        h = F.dropout(h, self.dropout, self.training)
+        return self.c2(h, self.active_edge_index, self.tau)
+
+    @torch.no_grad()
+    def update_pheromones(self, logits, y, train_mask, edge_index):
+        if not self.use_pheromone:
+            return
+        self._epoch += 1
+        num_nodes = logits.size(0)
+        probs = torch.softmax(logits, dim=-1)
+        safe_y = y.clamp_min(0)
+        true_prob = probs.gather(1, safe_y.unsqueeze(1)).squeeze(1)
+        reward_node = torch.zeros(num_nodes, device=logits.device, dtype=self.tau.dtype)
+        reward_node[train_mask] = 2.0 * true_prob[train_mask] - 1.0
+
+        # 1) active trail: identical evaporate/reinforce rule to PheroConv.
+        if self.evaporation_rate > 0:
+            self.tau.mul_(1.0 - self.evaporation_rate).add_(self.evaporation_rate * self.tau0)
+        if self.reinforcement_rate > 0:
+            src, dst = self.active_edge_index[0], self.active_edge_index[1]
+            current = reward_node
+            total_edge_reward = torch.zeros_like(self.tau)
+            for hop in range(max(1, self.credit_hops)):
+                lookup = dst if hop == 0 else src
+                total_edge_reward = total_edge_reward + (self.credit_decay ** hop) * current[lookup]
+                if hop + 1 < self.credit_hops:
+                    current = scatter(current[dst], src, dim=0, dim_size=num_nodes, reduce="mean")
+            self.tau.add_(self.reinforcement_rate * total_edge_reward)
+        self.tau.clamp_(self.tau_min, self.tau_max)
+
+        if self.candidate_edge_index.size(1) == 0:
+            return  # candidate pool fully promoted/exhausted
+
+        # 2) scout trail: reinforced by a train-reliability field propagated
+        # a few hops through the ACTIVE graph (never touches val/test
+        # labels), scoring each candidate by whether it would connect two
+        # regions the model is confident AND class-consistent about.
+        field = reward_node.clone()
+        cur = reward_node
+        active_src, active_dst = self.active_edge_index[0], self.active_edge_index[1]
+        for hop in range(1, self.candidate_propagation_hops + 1):
+            cur = scatter(cur[active_src], active_dst, dim=0, dim_size=num_nodes, reduce="mean")
+            field = field + (self.credit_decay ** hop) * cur
+
+        pred = logits.argmax(dim=-1)
+        csrc, cdst = self.candidate_edge_index[0], self.candidate_edge_index[1]
+        agree = torch.where(
+            pred[csrc] == pred[cdst],
+            torch.ones_like(field[csrc]), -torch.ones_like(field[csrc]),
+        )
+        candidate_reward = field[csrc] * field[cdst] * agree
+
+        if self.candidate_evaporation_rate > 0:
+            self.tau_candidate.mul_(1.0 - self.candidate_evaporation_rate).add_(
+                self.candidate_evaporation_rate * self.candidate_tau0)
+        if self.candidate_reinforcement_rate > 0:
+            self.tau_candidate.add_(self.candidate_reinforcement_rate * candidate_reward)
+        self.tau_candidate.clamp_(self.tau_min, self.tau_max)
+
+        # 3) promotion: the scouts have converged -- make the strongest
+        # shortcuts part of the real message-passing graph.
+        if self._epoch >= self.promote_warmup and self._epoch % self.promote_every == 0:
+            self._promote()
+
+    def _promote(self):
+        eligible = (self.tau_candidate > self.promote_threshold).nonzero(as_tuple=True)[0]
+        if eligible.numel() == 0:
+            return
+        cap = max(1, int(self.promote_cap_fraction * self.active_edge_index.size(1)))
+        if eligible.numel() > cap:
+            top = self.tau_candidate[eligible].topk(cap).indices
+            eligible = eligible[top]
+
+        promoted_edges = self.candidate_edge_index[:, eligible]
+        promoted_tau = torch.full(
+            (eligible.numel(),), self.tau0, device=self.tau.device, dtype=self.tau.dtype)
+        self.active_edge_index = torch.cat([self.active_edge_index, promoted_edges], dim=1)
+        self.tau = torch.cat([self.tau, promoted_tau])
+        self._num_promoted += int(eligible.numel())
+
+        keep = torch.ones(self.candidate_edge_index.size(1), dtype=torch.bool, device=self.tau.device)
+        keep[eligible] = False
+        self.candidate_edge_index = self.candidate_edge_index[:, keep]
+        self.tau_candidate = self.tau_candidate[keep]
+
+    def pheromone_statistics(self) -> Dict[str, float]:
+        tau = self.tau.detach()
+        return {
+            "tau_mean": tau.mean().item(),
+            "tau_std": tau.std(unbiased=False).item(),
+            "tau_min": tau.min().item(),
+            "tau_max": tau.max().item(),
+            "num_promoted_edges": float(self._num_promoted),
+            "num_active_edges": float(self.active_edge_index.size(1)),
         }
 
 
@@ -1111,6 +1552,8 @@ def build_model(name, data, cfg):
         return GAT(*common)
     if name == "graphsage":
         return GraphSAGE(*common)
+    if name == "fagcn":
+        return FAGCN(*common)
 
     if name == "pherognn":
         return PheroGNN(
@@ -1125,7 +1568,7 @@ def build_model(name, data, cfg):
             credit_decay=pheromone_cfg.get("credit_decay", 0.5),
         )
 
-    if name in {"pherognn_sage", "pherognn_sage_heuristic"}:
+    if name in {"pherognn_sage", "pherognn_sage_heuristic", "sage_plain"}:
         return PheroSAGE(
             *common,
             num_edges=data.edge_index.size(1),
@@ -1138,6 +1581,7 @@ def build_model(name, data, cfg):
             credit_decay=pheromone_cfg.get("credit_decay", 0.5),
             use_heuristic=(name == "pherognn_sage_heuristic"),
             beta=cfg.get("pheromone_v7", {}).get("beta", 0.5),
+            use_pheromone=(name != "sage_plain"),
         )
 
     if name == "pherognn_sage_appnp":
@@ -1156,7 +1600,7 @@ def build_model(name, data, cfg):
             appnp_alpha=appnp_cfg.get("appnp_alpha", 0.1),
         )
 
-    if name == "pherognn_gcnii":
+    if name in {"pherognn_gcnii", "gcnii_plain"}:
         gcnii_cfg = cfg.get("pheromone_gcnii", {})
         return PheroGCNII(
             *common,
@@ -1171,9 +1615,10 @@ def build_model(name, data, cfg):
             num_layers=gcnii_cfg.get("num_layers", 16),
             gcnii_alpha=gcnii_cfg.get("gcnii_alpha", 0.1),
             gcnii_lambda=gcnii_cfg.get("gcnii_lambda", 0.5),
+            use_pheromone=(name != "gcnii_plain"),
         )
 
-    if name == "pherognn_h2":
+    if name in {"pherognn_h2", "h2_plain"}:
         return PheroH2(
             *common,
             num_edges=data.edge_index.size(1),
@@ -1186,9 +1631,51 @@ def build_model(name, data, cfg):
             reinforcement_rate=pheromone_cfg.get("reinforcement_rate", 0.35),
             credit_hops=pheromone_cfg.get("credit_hops", 1),
             credit_decay=pheromone_cfg.get("credit_decay", 0.5),
+            use_pheromone=(name != "h2_plain"),
         )
 
-    if name in {"pherognn_gpr", "pherognn_gpr_fastgamma"}:
+    if name in {"pherognn_fagcn", "fagcn_plain"}:
+        return PheroFAGCN(
+            *common,
+            num_edges=data.edge_index.size(1),
+            tau0=pheromone_cfg.get("tau0", 1.0),
+            tau_min=pheromone_cfg.get("tau_min", 0.05),
+            tau_max=pheromone_cfg.get("tau_max", 5.0),
+            evaporation_rate=pheromone_cfg.get("evaporation_rate", 0.08),
+            reinforcement_rate=pheromone_cfg.get("reinforcement_rate", 0.35),
+            credit_hops=pheromone_cfg.get("credit_hops", 1),
+            credit_decay=pheromone_cfg.get("credit_decay", 0.5),
+            use_pheromone=(name != "fagcn_plain"),
+        )
+
+    if name == "pherognn_rewire":
+        rewire_cfg = cfg.get("pheromone_rewire", {})
+        candidate_pool = data.edge_index_2hop
+        feat_sim = getattr(data, "edge_index_feat_sim", None)
+        if feat_sim is not None and feat_sim.size(1) > 0:
+            candidate_pool = torch.cat([candidate_pool, feat_sim], dim=1)
+        return PheroRewire(
+            *common,
+            edge_index=data.edge_index,
+            edge_index_2hop=candidate_pool,
+            tau0=pheromone_cfg.get("tau0", 1.0),
+            tau_min=pheromone_cfg.get("tau_min", 0.05),
+            tau_max=pheromone_cfg.get("tau_max", 5.0),
+            evaporation_rate=pheromone_cfg.get("evaporation_rate", 0.08),
+            reinforcement_rate=pheromone_cfg.get("reinforcement_rate", 0.35),
+            credit_hops=pheromone_cfg.get("credit_hops", 1),
+            credit_decay=pheromone_cfg.get("credit_decay", 0.5),
+            candidate_tau0=rewire_cfg.get("candidate_tau0", 0.05),
+            candidate_evaporation_rate=rewire_cfg.get("candidate_evaporation_rate", 0.15),
+            candidate_reinforcement_rate=rewire_cfg.get("candidate_reinforcement_rate", 0.5),
+            candidate_propagation_hops=rewire_cfg.get("candidate_propagation_hops", 2),
+            promote_every=rewire_cfg.get("promote_every", 25),
+            promote_warmup=rewire_cfg.get("promote_warmup", 30),
+            promote_cap_fraction=rewire_cfg.get("promote_cap_fraction", 0.02),
+            promote_threshold_margin=rewire_cfg.get("promote_threshold_margin", 0.3),
+        )
+
+    if name in {"pherognn_gpr", "pherognn_gpr_fastgamma", "gpr_plain"}:
         gpr_cfg = cfg.get("pheromone_gpr", {})
         return PheroGPR(
             *common,
@@ -1203,6 +1690,7 @@ def build_model(name, data, cfg):
             K=gpr_cfg.get("K", 10),
             gpr_alpha=gpr_cfg.get("gpr_alpha", 0.1),
             gamma_lr_mult=(10.0 if name == "pherognn_gpr_fastgamma" else 1.0),
+            use_pheromone=(name != "gpr_plain"),
         )
 
     if name in PHEROGNN_V7_VARIANTS:
@@ -1224,14 +1712,14 @@ def build_model(name, data, cfg):
         kwargs.update(PHEROGNN_V7_VARIANTS[name])
         return PheroGNNv7(*common, num_edges=data.edge_index.size(1), **kwargs)
 
-    if name.startswith("pherognn_appnp"):
+    if name.startswith("pherognn_appnp") or name == "appnp_plain":
         appnp_cfg = cfg.get("pheromone_appnp", {})
         K = appnp_cfg.get("K", 10)
         appnp_alpha = appnp_cfg.get("appnp_alpha", 0.1)
         # allows dataset-dependent K to be exposed as separate named
         # candidates (e.g. "pherognn_appnp_k20") for PheroGNN-Select to
         # choose between via validation, without a config file per variant.
-        if name != "pherognn_appnp":
+        if name.startswith("pherognn_appnp_"):
             suffix = name[len("pherognn_appnp_"):]
             if suffix.startswith("k"):
                 K = int(suffix[1:])
@@ -1245,6 +1733,7 @@ def build_model(name, data, cfg):
             reinforcement_rate=appnp_cfg.get("reinforcement_rate", pheromone_cfg.get("reinforcement_rate", 0.35)),
             credit_hops=appnp_cfg.get("credit_hops", pheromone_cfg.get("credit_hops", 1)),
             credit_decay=appnp_cfg.get("credit_decay", pheromone_cfg.get("credit_decay", 0.5)),
+            use_pheromone=(name != "appnp_plain"),
             K=K,
             appnp_alpha=appnp_alpha,
         )

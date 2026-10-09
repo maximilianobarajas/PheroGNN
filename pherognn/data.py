@@ -30,6 +30,42 @@ def two_hop_edge_index(edge_index: torch.Tensor, num_nodes: int) -> torch.Tensor
     return torch.tensor(np.stack([A2.row, A2.col]), dtype=torch.long)
 
 
+def feature_similarity_edge_index(x: torch.Tensor, edge_index: torch.Tensor,
+                                   num_nodes: int, k: int = 10,
+                                   chunk_size: int = 2000) -> torch.Tensor:
+    """Top-k feature-cosine-similarity candidate pairs, excluding existing
+    1-hop edges and self-loops. A second, non-structural candidate pool for
+    PheroRewire: unlike the strict 2-hop pool (two_hop_edge_index), which
+    can only ever propose a pair that is already structurally nearby, this
+    can propose a shortcut between two nodes that look alike in feature
+    space but are far apart in the graph -- the kind of edge ACO-style
+    pheromone reinforcement should be positioned to discover if a genuine
+    long-range shortcut is what a dataset actually needs (tested after
+    strict 2-hop rewiring alone proved dataset-narrow: significant only on
+    Amazon Photo)."""
+    x = x.float()
+    x_norm = torch.nn.functional.normalize(x, p=2, dim=1, eps=1e-8)
+    existing = set(map(tuple, edge_index.t().tolist()))
+    k = min(k, num_nodes - 1)
+    rows, cols = [], []
+    for start in range(0, num_nodes, chunk_size):
+        end = min(start + chunk_size, num_nodes)
+        sims = x_norm[start:end] @ x_norm.t()
+        for i in range(end - start):
+            sims[i, start + i] = -1.0
+        topk = sims.topk(k, dim=1).indices
+        for i in range(end - start):
+            u = start + i
+            for v in topk[i].tolist():
+                if (u, v) in existing or (v, u) in existing:
+                    continue
+                rows.append(u)
+                cols.append(v)
+    if not rows:
+        return torch.zeros((2, 0), dtype=torch.long)
+    return torch.tensor([rows, cols], dtype=torch.long)
+
+
 def set_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
@@ -235,4 +271,11 @@ def load_dataset(name: str, cfg: dict, seed: int) -> Data:
         raise ValueError(f"Unknown dataset: {name}")
 
     data.edge_index_2hop = two_hop_edge_index(data.edge_index, data.num_nodes)
+
+    rewire_cfg = cfg.get("pheromone_rewire", {})
+    if rewire_cfg.get("use_feature_candidates", False):
+        feat_k = int(rewire_cfg.get("feature_candidate_k", 10))
+        data.edge_index_feat_sim = feature_similarity_edge_index(
+            data.x, data.edge_index, data.num_nodes, k=feat_k)
+
     return data
