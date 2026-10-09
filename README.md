@@ -518,6 +518,21 @@ This supersedes the single-dataset Amazon-Photo-only finding from
 `PheroRewire` (section 5) as the project's strongest, most
 broadly-validated pheromone-specific result.
 
+**Does the same recipe generalize to PheroGPR?** `PheroRewireGPR` applies
+the identical mechanism to PheroGPR's backbone (the other survivor of the
+section-3 audit). At 45 seeds across all 9 datasets, Holm-corrected within
+the family, the answer is **no, not broadly** -- only PubMed is
+significant (+0.0038, $p_{holm}=0.0089$); Cora (-0.0036, $p_{holm}=0.087$),
+Coauthor CS (+0.0011, $p_{holm}=0.051$), and Texas (+0.0360,
+$p_{holm}=0.168$) show a trend but do not cross the threshold at this seed
+count, and the rest are null. Unlike APPNP, scaling GPR further was not
+pursued given time constraints; this is reported as a modest, honest
+result rather than a second broad win, and is a natural candidate for
+further seed-scaling (`configs/final_rewire_gpr_full.yaml` / `_extra30.yaml`)
+if resumed. The APPNP result (seven of nine) remains the project's
+headline finding; GPR's is a weaker, dataset-narrower echo of the same
+"rewiring compounds with an already-working backbone" idea.
+
 ### Current honest summary
 
 - **Real, defensible, properly-powered pheromone-specific findings**:
