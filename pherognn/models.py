@@ -1388,7 +1388,9 @@ class _PheroRewireBase(nn.Module):
                  candidate_tau0=0.05, candidate_evaporation_rate=0.15,
                  candidate_reinforcement_rate=0.5, candidate_propagation_hops=2,
                  promote_every=25, promote_warmup=30, promote_cap_fraction=0.02,
-                 promote_threshold_margin=0.3, use_pheromone=True):
+                 promote_threshold_margin=0.3,
+                 demote_cap_fraction=0.0, demote_threshold_margin=0.1,
+                 use_pheromone=True):
         super().__init__()
         self.dropout = float(dropout)
         self.tau_eps = float(tau_eps)
@@ -1413,6 +1415,18 @@ class _PheroRewireBase(nn.Module):
         self.promote_warmup = int(promote_warmup)
         self.promote_cap_fraction = float(promote_cap_fraction)
         self.promote_threshold = self.candidate_tau0 + float(promote_threshold_margin)
+        # Pruning (demotion): the mirror image of promotion, and the one
+        # thing never tried across every other mechanism in this project --
+        # every GCN-backbone variant so far could only ever REWEIGHT or ADD
+        # edges, never remove a harmful one. demote_cap_fraction=0.0 (the
+        # default) disables this entirely, keeping PheroRewire's validated
+        # Amazon Photo result byte-for-byte unchanged; a nonzero value
+        # removes the weakest-tau active edges (original 1-hop or
+        # previously-promoted alike) every promotion cycle, each below
+        # `tau_min + demote_threshold_margin`, capped the same way
+        # promotion is.
+        self.demote_cap_fraction = float(demote_cap_fraction)
+        self.demote_threshold = self.tau_min + float(demote_threshold_margin)
 
         self.register_buffer("active_edge_index", edge_index.clone())
         self.register_buffer("tau", torch.full((edge_index.size(1),), self.tau0))
@@ -1420,6 +1434,7 @@ class _PheroRewireBase(nn.Module):
         self.register_buffer("tau_candidate", torch.full((edge_index_2hop.size(1),), self.candidate_tau0))
         self._epoch = 0
         self._num_promoted = 0
+        self._num_demoted = 0
 
     def effective_tau(self):
         return self.tau
@@ -1494,6 +1509,28 @@ class _PheroRewireBase(nn.Module):
         # shortcuts part of the real message-passing graph.
         if self._epoch >= self.promote_warmup and self._epoch % self.promote_every == 0:
             self._promote()
+            if self.demote_cap_fraction > 0:
+                self._demote()
+
+    def _demote(self):
+        # Mirror of _promote: remove the weakest-tau active edges (original
+        # 1-hop or previously-promoted alike). A node never ends up fully
+        # isolated even if every one of its real edges is demoted --
+        # PheroConv/PheroConvSAGE each add their own self-loop/self-transform
+        # independently of active_edge_index every forward call.
+        weak = (self.tau < self.demote_threshold).nonzero(as_tuple=True)[0]
+        if weak.numel() == 0:
+            return
+        cap = max(1, int(self.demote_cap_fraction * self.active_edge_index.size(1)))
+        if weak.numel() > cap:
+            bottom = self.tau[weak].topk(cap, largest=False).indices
+            weak = weak[bottom]
+
+        keep = torch.ones(self.active_edge_index.size(1), dtype=torch.bool, device=self.tau.device)
+        keep[weak] = False
+        self.active_edge_index = self.active_edge_index[:, keep]
+        self.tau = self.tau[keep]
+        self._num_demoted += int(weak.numel())
 
     def _promote(self):
         eligible = (self.tau_candidate > self.promote_threshold).nonzero(as_tuple=True)[0]
@@ -1524,6 +1561,7 @@ class _PheroRewireBase(nn.Module):
             "tau_min": tau.min().item(),
             "tau_max": tau.max().item(),
             "num_promoted_edges": float(self._num_promoted),
+            "num_demoted_edges": float(self._num_demoted),
             "num_active_edges": float(self.active_edge_index.size(1)),
         }
 
@@ -1557,6 +1595,37 @@ class PheroRewireSAGE(_PheroRewireBase):
         super().__init__(dropout, edge_index, edge_index_2hop, **kwargs)
         self.c1 = PheroConvSAGE(in_dim, hidden)
         self.c2 = PheroConvSAGE(hidden, out_dim)
+
+
+class PheroRewireAPPNP(_PheroRewireBase):
+    """Dynamic rewiring applied to PheroAPPNP's decoupled
+    feature-transform-then-K-hop-diffusion backbone instead of PheroConv's
+    2-layer GCN-style one -- see `_PheroRewireBase`. Motivated by building
+    on what already works rather than trying to rescue what does not:
+    PheroAPPNP's reweighting-only mechanism is one of only two backbones
+    (with PheroGPR) that showed a genuine, Holm-significant, non-harmful
+    pheromone gain on its own (Coauthor CS), unlike PheroConv/PheroSAGE
+    where rewiring's only win (Amazon Photo) sits on a backbone whose
+    reweighting alone is neutral, and unlike the heterophilic graphs where
+    three separate rewiring variants (plain, pruning, SAGE-backbone) all
+    failed to close the gap to GraphSAGE. Overrides `forward` entirely
+    (APPNP's architecture does not fit the two-PheroConv-layer pattern
+    `_PheroRewireBase.forward` assumes)."""
+
+    def __init__(self, in_dim, hidden, out_dim, dropout, edge_index, edge_index_2hop,
+                 K=10, appnp_alpha=0.1, **kwargs):
+        super().__init__(dropout, edge_index, edge_index_2hop, **kwargs)
+        self.lin1 = nn.Linear(in_dim, hidden)
+        self.lin2 = nn.Linear(hidden, out_dim)
+        self.prop = APPNP(K=int(K), alpha=float(appnp_alpha), cached=False,
+                           add_self_loops=True, normalize=True)
+
+    def forward(self, x, edge_index):
+        h = F.relu(self.lin1(x))
+        h = F.dropout(h, self.dropout, self.training)
+        h = self.lin2(h)
+        h = F.dropout(h, self.dropout, self.training)
+        return self.prop(h, self.active_edge_index, edge_weight=self.tau)
 
 
 PHEROGNN_V7_VARIANTS = {
@@ -1686,7 +1755,7 @@ def build_model(name, data, cfg):
             use_pheromone=(name != "fagcn_plain"),
         )
 
-    if name in {"pherognn_rewire", "pherognn_rewire_sage"}:
+    if name in {"pherognn_rewire", "pherognn_rewire_sage", "pherognn_rewire_prune", "pherognn_rewire_appnp"}:
         rewire_cfg = cfg.get("pheromone_rewire", {})
         candidate_pool = data.edge_index_2hop
         feat_sim = getattr(data, "edge_index_feat_sim", None)
@@ -1713,9 +1782,24 @@ def build_model(name, data, cfg):
             promote_warmup=rewire_cfg.get("promote_warmup", 30),
             promote_cap_fraction=rewire_cfg.get("promote_cap_fraction", 0.02),
             promote_threshold_margin=rewire_cfg.get("promote_threshold_margin", 0.3),
+            # "pherognn_rewire"/"pherognn_rewire_sage" ignore any
+            # demote_cap_fraction in cfg entirely (hardcoded 0.0) so they
+            # stay byte-identical to the already-validated promote-only
+            # mechanism regardless of what an experiment's YAML sets for
+            # "pherognn_rewire_prune" sharing the same pheromone_rewire block.
+            demote_cap_fraction=(
+                rewire_cfg.get("demote_cap_fraction", 0.02) if name == "pherognn_rewire_prune"
+                else 0.0
+            ),
+            demote_threshold_margin=rewire_cfg.get("demote_threshold_margin", 0.1),
         )
-        cls = PheroRewireSAGE if name == "pherognn_rewire_sage" else PheroRewire
-        return cls(*common, **rewire_kwargs)
+        if name == "pherognn_rewire_sage":
+            return PheroRewireSAGE(*common, **rewire_kwargs)
+        if name == "pherognn_rewire_appnp":
+            return PheroRewireAPPNP(
+                *common, K=rewire_cfg.get("K", 10),
+                appnp_alpha=rewire_cfg.get("appnp_alpha", 0.1), **rewire_kwargs)
+        return PheroRewire(*common, **rewire_kwargs)
 
     if name in {"pherognn_gpr", "pherognn_gpr_fastgamma", "gpr_plain"}:
         gpr_cfg = cfg.get("pheromone_gpr", {})
