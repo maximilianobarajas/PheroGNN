@@ -1628,6 +1628,50 @@ class PheroRewireAPPNP(_PheroRewireBase):
         return self.prop(h, self.active_edge_index, edge_weight=self.tau)
 
 
+class PheroRewireGPR(_PheroRewireBase):
+    """Dynamic rewiring applied to PheroGPR's learned-signed-combination
+    K-hop diffusion backbone instead of PheroConv's 2-layer GCN-style one
+    -- see `_PheroRewireBase` and `PheroRewireAPPNP`. The same
+    "build on what already works" logic: PheroGPR's reweighting-only
+    mechanism is the other backbone (besides PheroAPPNP) that showed a
+    genuine, non-harmful pheromone gain on its own (Amazon Photo), so
+    testing whether structural rewiring compounds with it too, rather than
+    retrying rewiring on a backbone already shown unsuited to it."""
+
+    def __init__(self, in_dim, hidden, out_dim, dropout, edge_index, edge_index_2hop,
+                 K=10, gpr_alpha=0.1, gamma_lr_mult=1.0, **kwargs):
+        super().__init__(dropout, edge_index, edge_index_2hop, **kwargs)
+        self.gamma_lr_mult = float(gamma_lr_mult)
+        self.lin1 = nn.Linear(in_dim, hidden)
+        self.lin2 = nn.Linear(hidden, out_dim)
+        self.K = int(K)
+        init_gammas = [gpr_alpha * (1 - gpr_alpha) ** k for k in range(self.K)]
+        init_gammas.append((1 - gpr_alpha) ** self.K)
+        self.gammas = nn.Parameter(torch.tensor(init_gammas, dtype=torch.float))
+
+    def param_groups(self, base_lr):
+        gamma_ids = {id(self.gammas)}
+        other = [p for p in self.parameters() if id(p) not in gamma_ids]
+        return [
+            {"params": other, "lr": base_lr},
+            {"params": [self.gammas], "lr": base_lr * self.gamma_lr_mult},
+        ]
+
+    def forward(self, x, edge_index):
+        h = F.relu(self.lin1(x))
+        h = F.dropout(h, self.dropout, self.training)
+        h0 = self.lin2(h)
+        h0 = F.dropout(h0, self.dropout, self.training)
+
+        num_nodes = h0.size(0)
+        current = h0
+        z = self.gammas[0] * h0
+        for k in range(1, self.K + 1):
+            current = _gcn_aggregate(current, self.active_edge_index, self.tau, num_nodes, self.tau_eps)
+            z = z + self.gammas[k] * current
+        return z
+
+
 PHEROGNN_V7_VARIANTS = {
     "pherognn_v7_heuristic": dict(use_heuristic=True),
     "pherognn_v7_dual": dict(dual_pheromone=True),
@@ -1755,7 +1799,7 @@ def build_model(name, data, cfg):
             use_pheromone=(name != "fagcn_plain"),
         )
 
-    if name in {"pherognn_rewire", "pherognn_rewire_sage", "pherognn_rewire_prune", "pherognn_rewire_appnp"}:
+    if name in {"pherognn_rewire", "pherognn_rewire_sage", "pherognn_rewire_prune", "pherognn_rewire_appnp", "pherognn_rewire_gpr"}:
         rewire_cfg = cfg.get("pheromone_rewire", {})
         candidate_pool = data.edge_index_2hop
         feat_sim = getattr(data, "edge_index_feat_sim", None)
@@ -1799,6 +1843,11 @@ def build_model(name, data, cfg):
             return PheroRewireAPPNP(
                 *common, K=rewire_cfg.get("K", 10),
                 appnp_alpha=rewire_cfg.get("appnp_alpha", 0.1), **rewire_kwargs)
+        if name == "pherognn_rewire_gpr":
+            return PheroRewireGPR(
+                *common, K=rewire_cfg.get("K", 10),
+                gpr_alpha=rewire_cfg.get("gpr_alpha", 0.1),
+                gamma_lr_mult=rewire_cfg.get("gamma_lr_mult", 1.0), **rewire_kwargs)
         return PheroRewire(*common, **rewire_kwargs)
 
     if name in {"pherognn_gpr", "pherognn_gpr_fastgamma", "gpr_plain"}:
