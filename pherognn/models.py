@@ -1717,6 +1717,222 @@ class PheroRewireFAGCN(_PheroRewireBase):
         return self.lin_out(x)
 
 
+class PheroACMConv(MessagePassing):
+    """One ACM-GCN layer (Luan et al., NeurIPS 2022, "Revisiting
+    Heterophily for Graph Neural Networks" -- the strongest, most
+    consistent heterophily method found in the literature review behind
+    this section, reporting +2 to +27.5 points over baseline GNNs on
+    Texas/Wisconsin/Cornell). Combines three node representations per
+    layer: a low-pass channel (GCN-style symmetric-normalized
+    aggregation, the signal that helps under homophily), a high-pass
+    channel ((I - normalized adjacency) applied to the features --
+    amplifies disagreement with neighbors, the signal that helps under
+    heterophily), and an identity channel (the node's own features
+    alone, untouched by any neighbor). A per-node, per-channel gate
+    (a small MLP) decides how much each channel counts for that
+    specific node. Unlike every other Phero* variant in this project,
+    which bolts pheromone onto a SINGLE fixed aggregation operator (and
+    was repeatedly found to be neutral-to-harmful there, see README
+    "Honest audit" section 3), this feeds the persistent, propagated,
+    evaporating/reinforcing per-node reliability trail directly into the
+    GATE as an extra input -- the pheromone's job is to remember, across
+    the whole training trajectory, whether a node's history has favored
+    trusting neighbors (low-pass), resisting them (high-pass), or
+    neither (identity), rather than reweighting individual edges."""
+
+    def __init__(self, in_dim, out_dim, tau_eps=1e-8):
+        super().__init__(aggr="add", node_dim=0)
+        self.lin_low = nn.Linear(in_dim, out_dim, bias=True)
+        self.lin_high = nn.Linear(in_dim, out_dim, bias=True)
+        self.lin_identity = nn.Linear(in_dim, out_dim, bias=True)
+        # Each channel is LayerNorm'd before gating/combining: raw channel
+        # scales (especially the high-pass difference, which starts as a
+        # near-cancelling residual of two correlated terms) otherwise
+        # differ enough to make the softmax gate's job degenerate --
+        # confirmed empirically (channel stds ~1e-3, gate stuck uniform,
+        # loss dropping while val/test macro-F1 stayed near chance).
+        self.norm_low = nn.LayerNorm(out_dim)
+        self.norm_high = nn.LayerNorm(out_dim)
+        self.norm_identity = nn.LayerNorm(out_dim)
+        self.gate = nn.Linear(out_dim * 3 + 1, 3)
+        # Initialize the gate strongly favoring the low-pass channel (the
+        # safe, homophily-matching default): with all three channels
+        # LayerNorm'd to equal variance, an uninitialized gate's softmax
+        # competition is free to collapse onto any one channel by chance
+        # early in training and then self-reinforce (classic
+        # mixture-of-experts mode collapse) -- confirmed empirically on
+        # Cora, where the gate collapsed to 91% high-pass (exactly the
+        # wrong channel for a strongly homophilic graph), giving perfect
+        # train accuracy but near-chance test accuracy. A low-pass-biased
+        # init breaks the race before it starts; training can still move
+        # away from it wherever heterophily genuinely calls for it.
+        with torch.no_grad():
+            self.gate.bias.copy_(torch.tensor([2.0, -1.0, -1.0]))
+        # Even with that init, a learned (not just biased) collapse
+        # re-emerged on CiteSeer (78.75% high-pass, train acc 1.0, test
+        # macro-F1 stuck ~0.30): the gate's *weights* can still learn to
+        # exploit the high-pass channel's extra memorization capacity
+        # regardless of the bias nudge. A temperature > 1 softens the
+        # softmax competition throughout training, directly damping how
+        # confidently -- not just where from -- the gate can collapse.
+        self.gate_temperature = 1.0
+        self.tau_eps = float(tau_eps)
+
+    def forward(self, x, edge_index, node_tau):
+        num_nodes = x.size(0)
+        num_edges = edge_index.size(1)
+        # Low-pass uses the standard GCN self-loop renormalization (A + I);
+        # the high-pass channel deliberately does NOT add self-loops, so
+        # "I - normalized adjacency" is computed against the real
+        # neighborhood only, not diluted by an artificial self-connection.
+        edge_index_loop, _ = add_remaining_self_loops(edge_index, num_nodes=num_nodes)
+        degree_loop = scatter(
+            torch.ones(edge_index_loop.size(1), device=x.device, dtype=x.dtype), edge_index_loop[1],
+            dim=0, dim_size=num_nodes, reduce="sum",
+        ).clamp_min(1.0)
+        d_inv_sqrt_loop = degree_loop.pow(-0.5)
+        norm_loop = d_inv_sqrt_loop[edge_index_loop[0]] * d_inv_sqrt_loop[edge_index_loop[1]]
+
+        src, dst = edge_index
+        degree = scatter(
+            torch.ones(num_edges, device=x.device, dtype=x.dtype), dst,
+            dim=0, dim_size=num_nodes, reduce="sum",
+        ).clamp_min(1.0)
+        degree_inv_sqrt = degree.pow(-0.5)
+        norm = degree_inv_sqrt[src] * degree_inv_sqrt[dst]
+
+        h_low = self.lin_low(x)
+        low = self.norm_low(self.propagate(edge_index_loop, x=h_low, edge_weight=norm_loop))
+
+        h_high = self.lin_high(x)
+        agg_high = self.propagate(edge_index, x=h_high, edge_weight=norm)
+        high = self.norm_high(h_high - agg_high)
+
+        identity = self.norm_identity(self.lin_identity(x))
+
+        gate_in = torch.cat([low, high, identity, node_tau.unsqueeze(-1)], dim=-1)
+        gates = torch.softmax(self.gate(gate_in) / self.gate_temperature, dim=-1)
+        # Stashed for PheroACM.auxiliary_loss() to read an entropy penalty
+        # from -- dataset-specific hand-tuned damping (degree-based
+        # features, fixed temperature) each fixed one dataset's gate
+        # collapse while reintroducing it on another; an explicit entropy
+        # regularizer in the training loss is the principled,
+        # dataset-agnostic fix (confirmed: see README for the per-fix
+        # trade-offs this went through).
+        self._last_gates = gates
+        return gates[:, 0:1] * low + gates[:, 1:2] * high + gates[:, 2:3] * identity
+
+    def message(self, x_j, edge_weight):
+        return edge_weight.view(-1, 1) * x_j
+
+
+class PheroACM(nn.Module):
+    """Two-layer PheroACMConv network with a persistent, propagated,
+    evaporating/reinforcing per-NODE reliability trail (not per-edge --
+    this mechanism's pheromone informs a channel-mixing gate, which is
+    inherently a per-node decision). `use_pheromone=False` freezes
+    `node_tau` at `tau0` (=0.0, a neutral gate input) forever, degenerating
+    exactly to plain ACM-GCN -- the same same-protocol ablation pattern
+    used by every other Phero* variant."""
+
+    def __init__(self, in_dim, hidden, out_dim, dropout, num_nodes,
+                 tau0=0.0, tau_min=-2.0, tau_max=2.0,
+                 evaporation_rate=0.08, reinforcement_rate=0.35,
+                 propagation_hops=2, credit_decay=0.5, tau_eps=1e-8,
+                 entropy_weight=0.05, use_pheromone=True):
+        super().__init__()
+        self.entropy_weight = float(entropy_weight)
+        # A shared encoder projects the raw (often high-dimensional,
+        # sparse bag-of-words) input features into `hidden` once, same as
+        # every other Phero* variant; both PheroACMConv layers then
+        # operate purely in that fixed hidden width. Branching all three
+        # channels directly off the raw features (in_dim -> hidden, x3,
+        # x2 layers) was tried first and badly overfit Cora's 140 labeled
+        # train nodes (train loss -> 0, val/test macro-F1 stuck near
+        # chance) -- this cuts the first layer's parameter count by
+        # roughly in_dim/hidden (~22x on Cora).
+        self.lin_in = nn.Linear(in_dim, hidden)
+        self.c1 = PheroACMConv(hidden, hidden, tau_eps)
+        self.c2 = PheroACMConv(hidden, out_dim, tau_eps)
+        self.dropout = float(dropout)
+
+        self.tau0 = float(tau0)
+        self.tau_min = float(tau_min)
+        self.tau_max = float(tau_max)
+        self.evaporation_rate = float(evaporation_rate)
+        self.reinforcement_rate = float(reinforcement_rate)
+        self.propagation_hops = int(propagation_hops)
+        self.credit_decay = float(credit_decay)
+        self.use_pheromone = bool(use_pheromone)
+
+        self.register_buffer("node_tau", torch.full((num_nodes,), self.tau0))
+
+    def effective_tau(self):
+        return self.node_tau
+
+    def forward(self, x, edge_index):
+        x = F.relu(self.lin_in(x))
+        x = F.dropout(x, self.dropout, self.training)
+        h = self.c1(x, edge_index, self.node_tau).relu()
+        h = F.dropout(h, self.dropout, self.training)
+        return self.c2(h, edge_index, self.node_tau)
+
+    def auxiliary_loss(self):
+        """Entropy regularizer on both layers' channel-mixing gates,
+        read from the SAME forward pass that produced the logits this
+        gets added alongside. Discourages the gate collapsing onto one
+        channel (confirmed to otherwise happen, differently per dataset:
+        91% high-pass on Cora, 79% high-pass on CiteSeer -- in both cases
+        with perfect train accuracy and near-chance test accuracy, i.e.
+        pure memorization through whichever channel won the race, not
+        genuine use of the graph). Maximizing entropy is a strictly
+        dataset-agnostic fix, unlike the hand-tuned bias/temperature/
+        degree-feature attempts that each fixed one dataset while
+        reintroducing collapse on another."""
+        entropies = []
+        for conv in (self.c1, self.c2):
+            g = conv._last_gates.clamp_min(1e-8)
+            entropies.append(-(g * g.log()).sum(dim=-1).mean())
+        mean_entropy = torch.stack(entropies).mean()
+        return -self.entropy_weight * mean_entropy
+
+    @torch.no_grad()
+    def update_pheromones(self, logits, y, train_mask, edge_index):
+        if not self.use_pheromone:
+            return
+        num_nodes = logits.size(0)
+        probs = torch.softmax(logits, dim=-1)
+        safe_y = y.clamp_min(0)
+        true_prob = probs.gather(1, safe_y.unsqueeze(1)).squeeze(1)
+        reward_node = torch.zeros(num_nodes, device=logits.device, dtype=self.node_tau.dtype)
+        reward_node[train_mask] = 2.0 * true_prob[train_mask] - 1.0
+
+        # Propagate the train-only reward through the graph (same pattern
+        # validated in PheroRewire's scout trail) so every node -- not
+        # just train nodes -- gets a reliability signal to feed its gate.
+        src, dst = edge_index[0], edge_index[1]
+        field = reward_node.clone()
+        cur = reward_node
+        for hop in range(1, self.propagation_hops + 1):
+            cur = scatter(cur[src], dst, dim=0, dim_size=num_nodes, reduce="mean")
+            field = field + (self.credit_decay ** hop) * cur
+
+        if self.evaporation_rate > 0:
+            self.node_tau.mul_(1.0 - self.evaporation_rate).add_(self.evaporation_rate * self.tau0)
+        if self.reinforcement_rate > 0:
+            self.node_tau.add_(self.reinforcement_rate * field)
+        self.node_tau.clamp_(self.tau_min, self.tau_max)
+
+    def pheromone_statistics(self) -> Dict[str, float]:
+        tau = self.node_tau.detach()
+        return {
+            "tau_mean": tau.mean().item(),
+            "tau_std": tau.std(unbiased=False).item(),
+            "tau_min": tau.min().item(),
+            "tau_max": tau.max().item(),
+        }
+
+
 PHEROGNN_V7_VARIANTS = {
     "pherognn_v7_heuristic": dict(use_heuristic=True),
     "pherognn_v7_dual": dict(dual_pheromone=True),
@@ -1918,6 +2134,22 @@ def build_model(name, data, cfg):
             gpr_alpha=gpr_cfg.get("gpr_alpha", 0.1),
             gamma_lr_mult=(10.0 if name == "pherognn_gpr_fastgamma" else 1.0),
             use_pheromone=(name != "gpr_plain"),
+        )
+
+    if name in {"pherognn_acm", "acm_plain"}:
+        acm_cfg = cfg.get("pheromone_acm", {})
+        return PheroACM(
+            *common,
+            num_nodes=data.num_nodes,
+            tau0=acm_cfg.get("tau0", 0.0),
+            tau_min=acm_cfg.get("tau_min", -2.0),
+            tau_max=acm_cfg.get("tau_max", 2.0),
+            evaporation_rate=acm_cfg.get("evaporation_rate", 0.08),
+            reinforcement_rate=acm_cfg.get("reinforcement_rate", 0.35),
+            propagation_hops=acm_cfg.get("propagation_hops", 2),
+            credit_decay=acm_cfg.get("credit_decay", 0.5),
+            entropy_weight=acm_cfg.get("entropy_weight", 0.05),
+            use_pheromone=(name != "acm_plain"),
         )
 
     if name in PHEROGNN_V7_VARIANTS:

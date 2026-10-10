@@ -12,9 +12,9 @@ from sklearn.metrics import (
     precision_recall_fscore_support,
     roc_auc_score,
 )
-from .models import PheroGNN, PheroGNNv7, PheroAPPNP, PheroSAGE, PheroSAGEAPPNP, PheroGCNII, PheroH2, PheroGPR, PheroFAGCN, PheroRewire, PheroRewireSAGE, PheroRewireAPPNP, PheroRewireGPR, PheroRewireFAGCN, PheroEnsemble
+from .models import PheroGNN, PheroGNNv7, PheroAPPNP, PheroSAGE, PheroSAGEAPPNP, PheroGCNII, PheroH2, PheroGPR, PheroFAGCN, PheroRewire, PheroRewireSAGE, PheroRewireAPPNP, PheroRewireGPR, PheroRewireFAGCN, PheroACM, PheroEnsemble
 
-PHERO_MODELS = (PheroGNN, PheroGNNv7, PheroAPPNP, PheroSAGE, PheroSAGEAPPNP, PheroGCNII, PheroH2, PheroGPR, PheroFAGCN, PheroRewire, PheroRewireSAGE, PheroRewireAPPNP, PheroRewireGPR, PheroRewireFAGCN)
+PHERO_MODELS = (PheroGNN, PheroGNNv7, PheroAPPNP, PheroSAGE, PheroSAGEAPPNP, PheroGCNII, PheroH2, PheroGPR, PheroFAGCN, PheroRewire, PheroRewireSAGE, PheroRewireAPPNP, PheroRewireGPR, PheroRewireFAGCN, PheroACM)
 
 
 def metrics(logits, y, mask, num_classes):
@@ -77,6 +77,15 @@ def train_one(model, data, cfg):
 
         logits = model(data.x, data.edge_index)
         loss = F.cross_entropy(logits[data.train_mask], data.y[data.train_mask])
+        if hasattr(model, "auxiliary_loss"):
+            # Opt-in hook: models carrying a mixture-of-experts-style gate
+            # (e.g. PheroACM) can add a regularization term computed from
+            # the SAME forward pass's internal state (e.g. gate entropy,
+            # to discourage the gate collapsing onto one channel -- found
+            # empirically to otherwise enable pure memorization on some
+            # datasets while generalizing on none). Models without this
+            # method are completely unaffected.
+            loss = loss + model.auxiliary_loss()
         loss.backward()
 
         if gradient_clip:
