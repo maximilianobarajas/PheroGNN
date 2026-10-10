@@ -12,9 +12,9 @@ from sklearn.metrics import (
     precision_recall_fscore_support,
     roc_auc_score,
 )
-from .models import PheroGNN, PheroGNNv7, PheroAPPNP, PheroSAGE, PheroSAGEAPPNP, PheroGCNII, PheroH2, PheroGPR, PheroFAGCN, PheroRewire, PheroRewireSAGE, PheroRewireAPPNP, PheroRewireGPR, PheroEnsemble
+from .models import PheroGNN, PheroGNNv7, PheroAPPNP, PheroSAGE, PheroSAGEAPPNP, PheroGCNII, PheroH2, PheroGPR, PheroFAGCN, PheroRewire, PheroRewireSAGE, PheroRewireAPPNP, PheroRewireGPR, PheroRewireFAGCN, PheroEnsemble
 
-PHERO_MODELS = (PheroGNN, PheroGNNv7, PheroAPPNP, PheroSAGE, PheroSAGEAPPNP, PheroGCNII, PheroH2, PheroGPR, PheroFAGCN, PheroRewire, PheroRewireSAGE, PheroRewireAPPNP, PheroRewireGPR)
+PHERO_MODELS = (PheroGNN, PheroGNNv7, PheroAPPNP, PheroSAGE, PheroSAGEAPPNP, PheroGCNII, PheroH2, PheroGPR, PheroFAGCN, PheroRewire, PheroRewireSAGE, PheroRewireAPPNP, PheroRewireGPR, PheroRewireFAGCN)
 
 
 def metrics(logits, y, mask, num_classes):

@@ -1682,6 +1682,41 @@ class PheroRewireGPR(_PheroRewireBase):
         return z
 
 
+class PheroRewireFAGCN(_PheroRewireBase):
+    """Dynamic rewiring applied to FAGCN's signed-attention backbone --
+    unlike PheroAPPNP (fixed positive teleport, homophily-biased by
+    construction) and PheroGPR (learned but never-actually-negative
+    gammas, see README), FAGCN is the *only* backbone in this family
+    explicitly designed for heterophily: its per-edge coefficient
+    alpha_ij = tanh(...) can take either sign, letting a layer act as a
+    high-pass filter on edges that need it. Testing whether genuinely new
+    structure (added via the scout trail) compounds with an
+    already-heterophily-aware backbone, rather than a homophily-neutral
+    one, is the most direct remaining attempt at closing more of the gap
+    to GraphSAGE/real heterophily SOTA with a pheromone-containing
+    mechanism. Overrides forward entirely since PheroFAGConv's layer
+    signature carries the x0 residual that PheroConv/PheroConvSAGE don't."""
+
+    def __init__(self, in_dim, hidden, out_dim, dropout, edge_index, edge_index_2hop,
+                 num_layers=2, fagcn_eps=0.3, **kwargs):
+        super().__init__(dropout, edge_index, edge_index_2hop, **kwargs)
+        self.lin_in = nn.Linear(in_dim, hidden)
+        self.lin_out = nn.Linear(hidden, out_dim)
+        self.convs = nn.ModuleList([
+            PheroFAGConv(hidden, fagcn_eps, self.tau_eps) for _ in range(int(num_layers))
+        ])
+
+    def forward(self, x, edge_index):
+        x = F.dropout(x, self.dropout, self.training)
+        x = F.relu(self.lin_in(x))
+        x = F.dropout(x, self.dropout, self.training)
+        x0 = x
+        tau_for_message = self.tau if self.reweight_active_edges else torch.ones_like(self.tau)
+        for conv in self.convs:
+            x = conv(x, x0, self.active_edge_index, tau_for_message)
+        return self.lin_out(x)
+
+
 PHEROGNN_V7_VARIANTS = {
     "pherognn_v7_heuristic": dict(use_heuristic=True),
     "pherognn_v7_dual": dict(dual_pheromone=True),
@@ -1810,7 +1845,8 @@ def build_model(name, data, cfg):
         )
 
     if name in {"pherognn_rewire", "pherognn_rewire_sage", "pherognn_rewire_sage_pure",
-                "pherognn_rewire_prune", "pherognn_rewire_appnp", "pherognn_rewire_gpr"}:
+                "pherognn_rewire_prune", "pherognn_rewire_appnp", "pherognn_rewire_gpr",
+                "pherognn_rewire_fagcn", "pherognn_rewire_fagcn_pure"}:
         rewire_cfg = cfg.get("pheromone_rewire", {})
         candidate_pool = data.edge_index_2hop
         feat_sim = getattr(data, "edge_index_feat_sim", None)
@@ -1847,7 +1883,7 @@ def build_model(name, data, cfg):
                 else 0.0
             ),
             demote_threshold_margin=rewire_cfg.get("demote_threshold_margin", 0.1),
-            reweight_active_edges=(name != "pherognn_rewire_sage_pure"),
+            reweight_active_edges=(name not in {"pherognn_rewire_sage_pure", "pherognn_rewire_fagcn_pure"}),
         )
         if name in {"pherognn_rewire_sage", "pherognn_rewire_sage_pure"}:
             return PheroRewireSAGE(*common, **rewire_kwargs)
@@ -1860,6 +1896,10 @@ def build_model(name, data, cfg):
                 *common, K=rewire_cfg.get("K", 10),
                 gpr_alpha=rewire_cfg.get("gpr_alpha", 0.1),
                 gamma_lr_mult=rewire_cfg.get("gamma_lr_mult", 1.0), **rewire_kwargs)
+        if name in {"pherognn_rewire_fagcn", "pherognn_rewire_fagcn_pure"}:
+            return PheroRewireFAGCN(
+                *common, num_layers=rewire_cfg.get("num_layers", 2),
+                fagcn_eps=rewire_cfg.get("fagcn_eps", 0.3), **rewire_kwargs)
         return PheroRewire(*common, **rewire_kwargs)
 
     if name in {"pherognn_gpr", "pherognn_gpr_fastgamma", "gpr_plain"}:

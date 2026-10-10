@@ -3,9 +3,9 @@ import numpy as np
 import pandas as pd
 import networkx as nx
 from scipy.stats import pearsonr, spearmanr
-from .models import PheroGNN, PheroGNNv7, PheroAPPNP, PheroSAGE, PheroSAGEAPPNP, PheroGCNII, PheroH2, PheroGPR, PheroFAGCN, PheroRewire, PheroRewireSAGE, PheroRewireAPPNP, PheroRewireGPR
+from .models import PheroGNN, PheroGNNv7, PheroAPPNP, PheroSAGE, PheroSAGEAPPNP, PheroGCNII, PheroH2, PheroGPR, PheroFAGCN, PheroRewire, PheroRewireSAGE, PheroRewireAPPNP, PheroRewireGPR, PheroRewireFAGCN
 
-PHERO_MODELS = (PheroGNN, PheroGNNv7, PheroAPPNP, PheroSAGE, PheroSAGEAPPNP, PheroGCNII, PheroH2, PheroGPR, PheroFAGCN, PheroRewire, PheroRewireSAGE, PheroRewireAPPNP, PheroRewireGPR)
+PHERO_MODELS = (PheroGNN, PheroGNNv7, PheroAPPNP, PheroSAGE, PheroSAGEAPPNP, PheroGCNII, PheroH2, PheroGPR, PheroFAGCN, PheroRewire, PheroRewireSAGE, PheroRewireAPPNP, PheroRewireGPR, PheroRewireFAGCN)
 
 
 def edge_table(model, data):
