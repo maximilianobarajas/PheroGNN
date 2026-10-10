@@ -1390,10 +1390,19 @@ class _PheroRewireBase(nn.Module):
                  promote_every=25, promote_warmup=30, promote_cap_fraction=0.02,
                  promote_threshold_margin=0.3,
                  demote_cap_fraction=0.0, demote_threshold_margin=0.1,
-                 use_pheromone=True):
+                 reweight_active_edges=True, use_pheromone=True):
         super().__init__()
         self.dropout = float(dropout)
         self.tau_eps = float(tau_eps)
+        # False: every active edge (original 1-hop or promoted alike) is
+        # message-passed with uniform weight, regardless of what the
+        # active trail's tau says -- isolating "does the graph structure
+        # itself growing help" from "does reweighting edges by pheromone
+        # help", since on mean-aggregation backbones (PheroConvSAGE) the
+        # latter was found to be actively harmful (see README "Honest
+        # audit" section 3) while structural growth alone was never
+        # tested in isolation there.
+        self.reweight_active_edges = bool(reweight_active_edges)
 
         self.tau0 = float(tau0)
         self.tau_min = float(tau_min)
@@ -1445,9 +1454,10 @@ class _PheroRewireBase(nn.Module):
         # through its OWN active_edge_index, which may since have grown
         # past it via promotion. `self.c1`/`self.c2` are set by the
         # subclass to a PheroConv-compatible layer.
-        h = self.c1(x, self.active_edge_index, self.tau).relu()
+        tau_for_message = self.tau if self.reweight_active_edges else torch.ones_like(self.tau)
+        h = self.c1(x, self.active_edge_index, tau_for_message).relu()
         h = F.dropout(h, self.dropout, self.training)
-        return self.c2(h, self.active_edge_index, self.tau)
+        return self.c2(h, self.active_edge_index, tau_for_message)
 
     @torch.no_grad()
     def update_pheromones(self, logits, y, train_mask, edge_index):
@@ -1799,7 +1809,8 @@ def build_model(name, data, cfg):
             use_pheromone=(name != "fagcn_plain"),
         )
 
-    if name in {"pherognn_rewire", "pherognn_rewire_sage", "pherognn_rewire_prune", "pherognn_rewire_appnp", "pherognn_rewire_gpr"}:
+    if name in {"pherognn_rewire", "pherognn_rewire_sage", "pherognn_rewire_sage_pure",
+                "pherognn_rewire_prune", "pherognn_rewire_appnp", "pherognn_rewire_gpr"}:
         rewire_cfg = cfg.get("pheromone_rewire", {})
         candidate_pool = data.edge_index_2hop
         feat_sim = getattr(data, "edge_index_feat_sim", None)
@@ -1836,8 +1847,9 @@ def build_model(name, data, cfg):
                 else 0.0
             ),
             demote_threshold_margin=rewire_cfg.get("demote_threshold_margin", 0.1),
+            reweight_active_edges=(name != "pherognn_rewire_sage_pure"),
         )
-        if name == "pherognn_rewire_sage":
+        if name in {"pherognn_rewire_sage", "pherognn_rewire_sage_pure"}:
             return PheroRewireSAGE(*common, **rewire_kwargs)
         if name == "pherognn_rewire_appnp":
             return PheroRewireAPPNP(
