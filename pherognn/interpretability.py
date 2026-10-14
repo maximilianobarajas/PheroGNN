@@ -15,7 +15,14 @@ def edge_table(model, data):
             "(effective_tau()); an ensemble of several has no single trail to report."
         )
 
-    src, dst = data.edge_index.detach().cpu().numpy()
+    # Dynamic-rewiring models (_PheroRewireBase subclasses) grow/shrink
+    # active_edge_index via promotion/demotion across training, so it can
+    # differ in length from the dataset's static data.edge_index by the time
+    # training ends -- use it when present so edges/tau stay aligned;
+    # static-structure models never touch active_edge_index and keep using
+    # data.edge_index as before.
+    edge_index = getattr(model, "active_edge_index", data.edge_index)
+    src, dst = edge_index.detach().cpu().numpy()
     tau = model.effective_tau().detach().cpu().numpy()
 
     return pd.DataFrame({"source": src, "target": dst, "pheromone": tau})
