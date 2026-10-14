@@ -1635,7 +1635,16 @@ class PheroRewireAPPNP(_PheroRewireBase):
         h = F.dropout(h, self.dropout, self.training)
         h = self.lin2(h)
         h = F.dropout(h, self.dropout, self.training)
-        return self.prop(h, self.active_edge_index, edge_weight=self.tau)
+        # Bug fixed: this previously ignored `reweight_active_edges` and
+        # always reweighted by self.tau regardless of the flag, unlike
+        # _PheroRewireBase.forward and PheroRewireFAGCN.forward (both
+        # correctly gate on it). Never affected any already-reported result
+        # ("pherognn_rewire_appnp" always has the flag True by construction,
+        # so self.tau was always the right value for it either way) -- only
+        # affects the "_pure" variant, added and used for the first time in
+        # the ogbn-arxiv experiments, whose "pure" reading must be redone.
+        tau_for_message = self.tau if self.reweight_active_edges else torch.ones_like(self.tau)
+        return self.prop(h, self.active_edge_index, edge_weight=tau_for_message)
 
 
 class PheroRewireGPR(_PheroRewireBase):
@@ -1674,10 +1683,15 @@ class PheroRewireGPR(_PheroRewireBase):
         h0 = F.dropout(h0, self.dropout, self.training)
 
         num_nodes = h0.size(0)
+        # Same fix as PheroRewireAPPNP.forward just above: gate on
+        # reweight_active_edges instead of always using self.tau. Latent
+        # until now -- no "_pure" name variant for GPR has ever been wired
+        # into build_model, so this never affected any reported result.
+        tau_for_message = self.tau if self.reweight_active_edges else torch.ones_like(self.tau)
         current = h0
         z = self.gammas[0] * h0
         for k in range(1, self.K + 1):
-            current = _gcn_aggregate(current, self.active_edge_index, self.tau, num_nodes, self.tau_eps)
+            current = _gcn_aggregate(current, self.active_edge_index, tau_for_message, num_nodes, self.tau_eps)
             z = z + self.gammas[k] * current
         return z
 

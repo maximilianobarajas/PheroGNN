@@ -720,7 +720,7 @@ replicate** ($-0.0005$ macro-F1, $p=0.69$) -- the 5-seed reading was noise.
 seeds ($p<0.00001$, unaffected), but self-training adds nothing on top of
 it anywhere tested. Not pursued further.
 
-### 12. ogbn-arxiv: the pheromone mechanism does not transfer to a 169k-node, temporally-split graph
+### 12. ogbn-arxiv: reweighting is harmful at scale, but pure structural rewiring is the project's cleanest significant result
 
 To test whether the validated mechanism generalizes past this project's
 small-to-medium (max ~18k node) benchmarks, added `ogbn_arxiv()`
@@ -738,39 +738,68 @@ CSR row slicing) as a scalable approximation, opt-in via
 Plain baselines are sane (GCN 66.2%, GraphSAGE 66.9% test accuracy with
 this project's modest `hidden_channels=64` -- lower than the OGB
 leaderboard's ~71-72% at `hidden=256`, but a reasonable, non-degenerate
-reading at this width). Every pheromone variant tested is **consistently
-harmful**, at 3-5 seeds each: plain reweighting (`pherognn_appnp`,
-default hyperparameters) -7.9pp macro-F1 / -5.2pp accuracy
-($p=0.0625$, n=5, every seed negative); rewiring with reweighting
-(`pherognn_rewire_appnp`, sampled candidates) -7.0pp / -5.0pp, essentially
-identical damage; a **structure-only "pure" variant** (no reweighting at
-all, isolating rewiring from reweighting the same way section 7 did for
-SAGE) -7.0pp / -5.5pp, **equally harmful** -- ruling out reweighting
-specifically as the cause, since pure structural growth alone does the same
-damage. A much narrower tau range ($[0.5, 2.0]$ instead of the default
-$[0.05, 5.0]$, reducing how far reinforcement can distort any one edge)
-cut the damage substantially but did not eliminate it (-1.9 to -2.4pp
-macro-F1 at 3 seeds, still consistently negative); fewer APPNP propagation
-hops ($K{=}3$ instead of $10$) made no difference to that residual harm.
+reading at this width). **Reweighting is consistently harmful** at every
+setting tried: plain reweighting (`pherognn_appnp`, default hyperparameters)
+-7.9pp macro-F1 / -5.2pp accuracy at 5 seeds (every seed negative); a much
+narrower tau range ($[0.5,2.0]$ instead of $[0.05,5.0]$) cut the damage to
+-1.9pp to -2.4pp but never reversed it; fewer APPNP hops ($K{=}3$) made no
+difference.
 
-**Verdict: the pheromone mechanism, in every form tested, does not transfer
-to ogbn-arxiv.** The damage shrinks with gentler hyperparameters but never
-reverses, and is remarkably consistent in direction across four very
-different configurations -- this looks like a real property of the method
-at this scale, not noise or a single bad hyperparameter. The most likely
-explanation (not fully verified, flagged honestly as a hypothesis): reward
--driven reinforcement only ever sees training-node feedback, and ogbn-arxiv's
-training nodes are *structurally different* from its test nodes (older
-papers vs. newer ones, a genuine temporal shift) in a way none of this
-project's other benchmarks have -- so the pheromone trail may be learning
-to trust exactly the neighborhood patterns that generalize worst to the
-held-out distribution. Not pursued further within this project's scope;
-documented here as an honest scale/distribution-shift boundary of the
-method, consistent with this project's practice of reporting negative
-results as rigorously as positive ones.
+**A first "pure" (structure-only, no reweighting) reading looked equally
+harmful (-7.0pp) -- but this reading was wrong.** `PheroRewireAPPNP.forward`
+(and `PheroRewireGPR.forward`) hard-coded `edge_weight=self.tau` and never
+actually checked `reweight_active_edges`, unlike `_PheroRewireBase.forward`
+and `PheroRewireFAGCN.forward` (both already correct). The bug never
+affected any previously-reported result -- `pherognn_rewire_appnp` always
+has the flag `True` by construction, so `self.tau` was always the right
+value for it regardless -- but it meant the ogbn-arxiv "pure" variant was
+never actually pure; it silently reweighted exactly like the harmful
+version, which is why the two readings matched. Fixed (both methods now
+gate on the flag like the rest of the family), and the pure variant was
+re-run.
+
+**With the fix, pure structural rewiring is a clean, substantial win.** At
+15 seeds (`configs/ogbn_arxiv_rewire_pure_pilot.yaml` + `_pure_scale.yaml`),
+`pherognn_rewire_appnp_pure` beats `appnp_plain`:
+
+| Metric | appnp_plain | pure (fixed) | diff | wins | $p$ |
+|---|---|---|---|---|---|
+| macro-F1 | 0.3449 | 0.3636 | **+0.0187** | **15/15** | **0.00006** |
+| accuracy | 0.6572 | 0.6616 | +0.0044 | 12/15 | 0.023 |
+
+Every single one of 15 seeds improves macro-F1 -- the cleanest, most
+consistent result in this entire project, on the largest graph by two
+orders of magnitude and the only one with a genuine train/test distribution
+shift. 739,774 edges get promoted into the active graph (confirmed via
+`num_promoted_edges`, +32% over the original 2.3M), so this is real
+structural growth, not a no-op. Reweighting demonstrably hurts generalization
+under temporal shift (plausible mechanism, consistent with section 10's
+"pure" SAGE finding: reward-driven tau only ever sees train-node feedback,
+and here train/test nodes are *structurally* different eras of the
+citation graph); adding new, pheromone-selected structure, with every
+active edge left at uniform weight, does not have that problem and
+instead helps.
+
+**Verdict: section 7's "rewiring is the safe half of the mechanism,
+reweighting is the risky half" finding generalizes to a 169k-node graph
+with genuine distribution shift -- and here, unlike anywhere else in this
+project, pure rewiring does not just match the baseline, it significantly
+beats it.** This is now the project's single strongest statistical result
+(lower $p$, more consistent win rate, than any Holm-corrected finding in
+sections 6 or 7), on the most realistic and largest-scale benchmark tested.
 
 ### Current honest summary
 
+- **The project's strongest single result**: on ogbn-arxiv (169k nodes,
+  genuine temporal train/test split, section 12), `pherognn_rewire_appnp_pure`
+  (pure structural rewiring, no reweighting) beats plain APPNP on macro-F1
+  in **15 of 15 seeds** ($p=0.00006$) and accuracy in 12/15 ($p=0.023$) --
+  tighter and more consistent than any Holm-corrected result elsewhere in
+  this project, on two orders of magnitude more nodes than anything else
+  tested, and the only benchmark here with a real distribution shift. Found
+  only after fixing a real bug (`PheroRewireAPPNP`/`PheroRewireGPR.forward`
+  silently ignoring `reweight_active_edges`) that had made an earlier
+  "pure" reading look just as harmful as reweighting itself.
 - **Real, defensible, properly-powered pheromone-specific findings**:
   `pherognn_rewire_appnp` significantly beats plain APPNP on **four of
   nine** datasets (Amazon Photo, CiteSeer, Coauthor CS, PubMed) --
@@ -817,23 +846,26 @@ results as rigorously as positive ones.
   specifically (section 10 — retracted, was a directed-graph bug artifact);
   that self-training compounds with rewiring anywhere it was tested
   (section 11 — a promising 5-seed CiteSeer reading did not replicate at 45
-  seeds); that the pheromone mechanism, in any form, generalizes to a
-  large-scale, temporally-split graph (section 12 — ogbn-arxiv, every
-  variant tested was harmful, though a narrow tau range substantially
-  reduces the damage).
-- **Headline results for a write-up, in order**: `pherognn_rewire_appnp`
-  (section 6/10, 4/9 datasets significant, Holm-corrected, 45-90 seeds,
-  corrected from an earlier 7/9 reading) and `pherognn_rewire_sage_pure`
-  (section 7, parity with GraphSAGE on heterophily, 15 seeds). Both are
-  small, honest, statistically rigorous effects on top of literature
-  -standard baselines -- not claims of beating external SOTA heterophily
-  methods (ACM-GCN, GloGNN, GGCN; see the literature comparison this audit
-  is based on). The WebKB directed-graph bug fix (section 10) and the
-  ogbn-arxiv scale boundary (section 12) are independently reportable
-  methodological contributions: finding and correcting a real preprocessing
-  bug in standard heterophily benchmarks, and establishing where the
-  method's benefits stop holding, are both the kind of rigor that makes the
-  smaller positive results more credible, not less.
+  seeds); that *reweighting* generalizes to a large-scale, temporally-split
+  graph (section 12 — ogbn-arxiv, every reweighting variant tested was
+  consistently harmful, though a narrow tau range substantially reduces the
+  damage) — but *pure rewiring without reweighting* does generalize there,
+  and significantly helps (section 12, corrected after fixing the
+  `reweight_active_edges` bug described above).
+- **Headline results for a write-up, in order**: `pherognn_rewire_appnp_pure`
+  on ogbn-arxiv (section 12, 15/15 seeds win on macro-F1, $p=0.00006$, the
+  project's single strongest result); `pherognn_rewire_appnp` on the
+  standard 9-dataset family (section 6/10, 4/9 datasets significant,
+  Holm-corrected, 45-90 seeds, corrected from an earlier 7/9 reading); and
+  `pherognn_rewire_sage_pure` (section 7, parity with GraphSAGE on
+  heterophily, 15 seeds). None of these are claims of beating external SOTA
+  methods (ACM-GCN, GloGNN, GGCN on heterophily; the OGB leaderboard on
+  ogbn-arxiv) -- they are effects on top of this project's own literature
+  -standard baselines. The WebKB directed-graph bug fix (section 10) and
+  the `reweight_active_edges` fix that uncovered section 12's real result
+  are independently reportable methodological contributions: finding and
+  correcting real bugs is what made both the ogbn-arxiv result and the
+  corrected 4/9 reading trustworthy in the first place.
 
 ## Elliptic (optional)
 

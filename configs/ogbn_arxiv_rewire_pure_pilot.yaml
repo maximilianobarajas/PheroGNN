@@ -1,0 +1,75 @@
+experiment:
+  datasets:
+  - ogbn_arxiv
+  models:
+  - appnp_plain
+  - pherognn_rewire_appnp_pure
+  seeds:
+  - 0
+  - 1
+  - 2
+  - 3
+  - 4
+  epochs: 400
+  patience: 60
+  selection_metric: macro_f1
+model:
+  hidden_channels: 64
+  dropout: 0.5
+  learning_rate: 0.01
+  weight_decay: 0.0005
+pheromone:
+  tau0: 1.0
+  tau_min: 0.05
+  tau_max: 5.0
+  evaporation_rate: 0.08
+  reinforcement_rate: 0.35
+  credit_hops: 1
+  credit_decay: 0.5
+  gradient_clip: 5.0
+pheromone_appnp:
+  tau0: 1.0
+  tau_min: 0.05
+  tau_max: 5.0
+  evaporation_rate: 0.08
+  reinforcement_rate: 0.35
+  credit_hops: 1
+  credit_decay: 0.5
+  K: 10
+  appnp_alpha: 0.1
+pheromone_rewire:
+  K: 10
+  appnp_alpha: 0.1
+  use_sampled_candidates: true
+  candidate_samples_per_node: 20
+  candidate_tau0: 0.05
+  candidate_evaporation_rate: 0.15
+  candidate_reinforcement_rate: 0.5
+  candidate_propagation_hops: 2
+  promote_every: 25
+  promote_warmup: 30
+  promote_cap_fraction: 0.02
+  promote_threshold_margin: 0.3
+synthetic:
+  num_legit: 420
+  num_fraud: 80
+  num_features: 16
+  train_ratio: 0.6
+  val_ratio: 0.2
+planetoid:
+  root: data/planetoid
+  use_public_split: true
+webkb:
+  root: data/webkb
+amazon:
+  root: data/amazon
+coauthor:
+  root: data/coauthor
+ogb:
+  root: data/ogb
+elliptic:
+  directory: data/elliptic
+  make_undirected: true
+  temporal_split: true
+output:
+  directory: results_ogbn_arxiv_rewire_pure_pilot2
