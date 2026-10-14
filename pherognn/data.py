@@ -30,6 +30,39 @@ def two_hop_edge_index(edge_index: torch.Tensor, num_nodes: int) -> torch.Tensor
     return torch.tensor(np.stack([A2.row, A2.col]), dtype=torch.long)
 
 
+def two_hop_edge_index_sampled(edge_index: torch.Tensor, num_nodes: int,
+                                samples_per_node: int = 20, seed: int = 0) -> torch.Tensor:
+    """Randomly-sampled approximation of `two_hop_edge_index` for graphs
+    where the exact strict 2-hop set is too large to materialize (ogbn-arxiv:
+    ~590M strict pairs, ~9.4GB just for the index tensor, from average degree
+    ~14 squared over 169k nodes). Does two random single-hop walks per sample
+    (uniform over each node's neighbors, via CSR row slicing) instead of the
+    full sparse matrix product -- a standard neighbor-sampling approximation,
+    not an exact strict-2-hop set (may include a few pairs that are also
+    1-hop edges; PheroRewire's promotion logic tolerates redundant candidates
+    fine, it just wastes a slot, not correctness)."""
+    rng = np.random.default_rng(seed)
+    src, dst = edge_index.cpu().numpy()
+    A = sp.coo_matrix((np.ones(len(src)), (src, dst)), shape=(num_nodes, num_nodes)).tocsr()
+    indptr, indices = A.indptr, A.indices
+    degree = np.diff(indptr)
+
+    nodes = np.repeat(np.arange(num_nodes), samples_per_node)
+    valid = degree[nodes] > 0
+    nodes = nodes[valid]
+    offset1 = (rng.random(len(nodes)) * degree[nodes]).astype(np.int64)
+    mid = indices[indptr[nodes] + offset1]
+
+    valid2 = degree[mid] > 0
+    nodes, mid = nodes[valid2], mid[valid2]
+    offset2 = (rng.random(len(nodes)) * degree[mid]).astype(np.int64)
+    end = indices[indptr[mid] + offset2]
+
+    keep = end != nodes
+    pairs = np.unique(np.stack([nodes[keep], end[keep]]), axis=1)
+    return torch.tensor(pairs, dtype=torch.long)
+
+
 def n_hop_edge_index(edge_index: torch.Tensor, num_nodes: int, hops: int) -> torch.Tensor:
     """Strict n-hop candidate pairs: reachable via a walk of exactly `hops`
     steps that is not already reachable in any shorter number of steps (or
@@ -180,11 +213,55 @@ def webkb(name, root="data/webkb", seed=0) -> Data:
     seeds still vary the split like every other dataset here."""
     ds = WebKB(root=root, name=name, transform=T.NormalizeFeatures())
     data = ds[0]
+    # PyG's raw WebKB graphs are DIRECTED hyperlink graphs (only ~13-23% of
+    # edges are mutual, confirmed empirically) -- every symmetric-normalized
+    # aggregator in this project (GCN/FAGCN/APPNP/GPR-style) silently ran on
+    # this directed graph until now. Standard heterophily-benchmark practice
+    # (Geom-GCN and everything built on its splits) treats these as
+    # undirected; same convention already used for `elliptic()` below.
+    data.edge_index = coalesce(to_undirected(data.edge_index), num_nodes=data.num_nodes)
     split = seed % data.train_mask.size(1)
     data.train_mask = data.train_mask[:, split]
     data.val_mask = data.val_mask[:, split]
     data.test_mask = data.test_mask[:, split]
     data.dataset_name = name.lower()
+    data.num_classes = ds.num_classes
+    return data
+
+
+def ogbn_arxiv(root="data/ogb") -> Data:
+    """ogbn-arxiv (Hu et al., OGB, NeurIPS 2020): 169,343 CS-arXiv papers,
+    128-dim word2vec-averaged title/abstract embeddings, 40 subject-area
+    classes, standard OGB train/valid/test split by publication year (not
+    random -- a real distribution shift, unlike every other dataset here).
+    Two orders of magnitude bigger than any other graph in this project,
+    included to test whether the validated pheromone-rewiring mechanism
+    (section 6/7 of the README) generalizes past small citation/web graphs.
+    The raw graph is a DIRECTED citation edge (paper -> cited paper); made
+    undirected here from the start, for the same reason the WebKB loader
+    above was fixed to do this -- every symmetric-normalized aggregator in
+    this project assumes bidirectional message flow."""
+    import torch.serialization
+    from torch_geometric.data.data import DataEdgeAttr, DataTensorAttr
+    from torch_geometric.data.storage import GlobalStorage
+    from ogb.nodeproppred import PygNodePropPredDataset
+    torch.serialization.add_safe_globals([DataEdgeAttr, DataTensorAttr, GlobalStorage])
+
+    ds = PygNodePropPredDataset(name="ogbn-arxiv", root=root)
+    data = ds[0]
+    data.y = data.y.view(-1)
+    data.edge_index = coalesce(to_undirected(data.edge_index), num_nodes=data.num_nodes)
+
+    split = ds.get_idx_split()
+    num_nodes = data.num_nodes
+    data.train_mask = torch.zeros(num_nodes, dtype=torch.bool)
+    data.val_mask = torch.zeros(num_nodes, dtype=torch.bool)
+    data.test_mask = torch.zeros(num_nodes, dtype=torch.bool)
+    data.train_mask[split["train"]] = True
+    data.val_mask[split["valid"]] = True
+    data.test_mask[split["test"]] = True
+
+    data.dataset_name = "ogbn_arxiv"
     data.num_classes = ds.num_classes
     return data
 
@@ -295,12 +372,30 @@ def load_dataset(name: str, cfg: dict, seed: int) -> Data:
     elif name == "elliptic":
         c = cfg["elliptic"]
         data = elliptic(c["directory"], seed, c["make_undirected"], c["temporal_split"])
+    elif name == "ogbn_arxiv":
+        c = cfg.get("ogb", {"root": "data/ogb"})
+        data = ogbn_arxiv(c.get("root", "data/ogb"))
     else:
         raise ValueError(f"Unknown dataset: {name}")
 
-    data.edge_index_2hop = two_hop_edge_index(data.edge_index, data.num_nodes)
-
     rewire_cfg = cfg.get("pheromone_rewire", {})
+
+    # ogbn-arxiv's strict 2-hop pool is ~590M pairs (its average degree
+    # squared, over 169k nodes) -- ~9.4GB just for the index tensor, and
+    # >1 minute to compute every single run. Every rewiring-family model
+    # needs this, but no non-rewiring model (gcn/graphsage/appnp_plain/
+    # pherognn_appnp reweight-only/etc.) ever touches `edge_index_2hop`, so
+    # skip it by default here and only pay the cost for datasets that fit
+    # comfortably (every other one in this project); ogbn-arxiv rewiring
+    # must opt in via `pheromone_rewire.use_sampled_candidates` to get the
+    # randomly-sampled approximation instead.
+    if name != "ogbn_arxiv":
+        data.edge_index_2hop = two_hop_edge_index(data.edge_index, data.num_nodes)
+    elif rewire_cfg.get("use_sampled_candidates", False):
+        samples = rewire_cfg.get("candidate_samples_per_node", 20)
+        data.edge_index_2hop = two_hop_edge_index_sampled(
+            data.edge_index, data.num_nodes, samples_per_node=samples, seed=seed)
+
     if rewire_cfg.get("use_feature_candidates", False):
         feat_k = int(rewire_cfg.get("feature_candidate_k", 10))
         data.edge_index_feat_sim = feature_similarity_edge_index(

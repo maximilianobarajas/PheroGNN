@@ -8,7 +8,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pherognn.data import load_dataset, set_seed
 from pherognn.models import build_model
-from pherognn.train import train_one, train_select, BASELINE_SELECT_FAMILY
+from pherognn.train import train_one, train_select, train_self_training, BASELINE_SELECT_FAMILY
 from pherognn.interpretability import edge_table, node_scores, centrality_analysis
 
 
@@ -51,6 +51,19 @@ def main():
                 elif model_name == "baseline_select":
                     model, history, result = train_select(
                         build_model, data, cfg, family=BASELINE_SELECT_FAMILY)
+                elif model_name.endswith("_selftrain"):
+                    # Standalone self-training on any single architecture
+                    # (base name = everything before "_selftrain"), bypassing
+                    # train_select's ensemble entirely -- isolates whether
+                    # pseudo-labeling the ~39-92% of Planetoid-style nodes
+                    # outside train/val/test helps a given backbone on its
+                    # own, rather than diluted as one more ensemble candidate.
+                    base_name = model_name[: -len("_selftrain")]
+                    st_cfg = cfg.get("self_training", {})
+                    model, history, result = train_self_training(
+                        build_model, data, cfg, base_name=base_name,
+                        confidence_threshold=st_cfg.get("confidence_threshold", 0.95),
+                        max_fraction=st_cfg.get("max_fraction", 0.3))
                 else:
                     model = build_model(model_name, data, cfg).to(device)
                     model, history, result = train_one(model, data, cfg)

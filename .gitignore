@@ -6,6 +6,7 @@ data/planetoid/
 data/webkb/
 data/amazon/
 data/coauthor/
+data/ogb/
 data/elliptic/*.csv
 results/
 results_*/

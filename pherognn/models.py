@@ -2074,9 +2074,18 @@ def build_model(name, data, cfg):
         )
 
     if name in {"pherognn_rewire", "pherognn_rewire_sage", "pherognn_rewire_sage_pure",
-                "pherognn_rewire_prune", "pherognn_rewire_appnp", "pherognn_rewire_gpr",
+                "pherognn_rewire_prune", "pherognn_rewire_appnp", "pherognn_rewire_appnp_aggressive",
+                "pherognn_rewire_appnp_pure", "pherognn_rewire_gpr",
                 "pherognn_rewire_fagcn", "pherognn_rewire_fagcn_pure"}:
-        rewire_cfg = cfg.get("pheromone_rewire", {})
+        # "_aggressive" reads a separate promotion-hyperparameter block (same
+        # pheromone/tau0 etc. as the validated recipe, just a faster-growing
+        # candidate pool) to directly test whether more aggressive rewiring
+        # widens the already-significant CiteSeer/Amazon Photo/Coauthor
+        # CS/PubMed margin, without touching the validated config's own block.
+        rewire_cfg = cfg.get(
+            "pheromone_rewire_aggressive" if name == "pherognn_rewire_appnp_aggressive" else "pheromone_rewire",
+            {},
+        )
         candidate_pool = data.edge_index_2hop
         feat_sim = getattr(data, "edge_index_feat_sim", None)
         if feat_sim is not None and feat_sim.size(1) > 0:
@@ -2112,11 +2121,13 @@ def build_model(name, data, cfg):
                 else 0.0
             ),
             demote_threshold_margin=rewire_cfg.get("demote_threshold_margin", 0.1),
-            reweight_active_edges=(name not in {"pherognn_rewire_sage_pure", "pherognn_rewire_fagcn_pure"}),
+            reweight_active_edges=(name not in {
+                "pherognn_rewire_sage_pure", "pherognn_rewire_fagcn_pure", "pherognn_rewire_appnp_pure",
+            }),
         )
         if name in {"pherognn_rewire_sage", "pherognn_rewire_sage_pure"}:
             return PheroRewireSAGE(*common, **rewire_kwargs)
-        if name == "pherognn_rewire_appnp":
+        if name in {"pherognn_rewire_appnp", "pherognn_rewire_appnp_aggressive", "pherognn_rewire_appnp_pure"}:
             return PheroRewireAPPNP(
                 *common, K=rewire_cfg.get("K", 10),
                 appnp_alpha=rewire_cfg.get("appnp_alpha", 0.1), **rewire_kwargs)

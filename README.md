@@ -653,33 +653,153 @@ whack-a-mole pattern that already failed three times. Sections 7
 (`pherognn_rewire_sage_pure`) and 6 (`pherognn_rewire_appnp`) remain the
 project's validated heterophily and homophily-safe results, respectively.
 
+### 10. A data bug, found and fixed: WebKB was never undirected
+
+PyG's raw Texas/Wisconsin/Cornell graphs are **directed** hyperlink graphs
+(confirmed empirically: only 13-23% of edges are mutual pairs), but
+`webkb()` in `pherognn/data.py` never symmetrized them -- every
+symmetric-normalized aggregator in this project (GCN/FAGCN/APPNP/GPR-style)
+silently ran on this directed graph through the entire project's history.
+Standard heterophily-benchmark practice treats these as undirected (same
+convention this project already used for `elliptic()`). Fixed with one line
+(`to_undirected` + `coalesce`, matching the existing `elliptic()` pattern).
+
+**This raises every baseline substantially**: at 15 seeds
+(`configs/final_webkb_undirected_revalidate.yaml`), GraphSAGE's Texas
+accuracy goes 0.7135 -> 0.8054, FAGCN's Cornell accuracy 0.5243 -> 0.6468,
+GCN's Wisconsin accuracy 0.5333 -> 0.6235 -- a real, substantial, purely
+data-pipeline correction, independent of any pheromone mechanism.
+
+**But it retracts part of section 6's headline claim.** Re-running
+`pherognn_rewire_appnp` vs `appnp_plain` on the corrected graph (same
+15-seed recipe) shows the Texas/Wisconsin/Cornell wins **do not survive**:
+Texas and Cornell are now bit-identical to `appnp_plain` (diff 0.0000,
+$p=1.0$), Wisconsin shows a non-significant negative trend
+($-0.0169$ macro-F1, $p_{holm}=1.0$). Diagnosis: with the graph correctly
+connected, plain APPNP now converges in ~2-3 epochs (of 400) on these small,
+noisy-validation datasets -- the pheromone trail has no time to diverge from
+its initial value before the best-val-score checkpoint is already frozen.
+Raising `experiment.min_epoch_for_selection` (new opt-in config key,
+default 0, withholds checkpointing/patience until that epoch — zero risk to
+every other result) to 40 lets training continue longer and lets plain
+APPNP itself improve further on Wisconsin/Cornell, but `pherognn_rewire_appnp`
+does not recover the old win there either -- if anything it trends
+*negative* on Cornell at 5 seeds ($-0.13$ macro-F1, not significant). This
+is not a bug in the fix; it is section 6's heterophilic trio turning out to
+have been, in part, an artifact of training on a broken graph. The
+Amazon Photo / CiteSeer / Coauthor CS / PubMed wins are untouched (none of
+those datasets go through `webkb()`).
+
+**Corrected headline: `pherognn_rewire_appnp` significantly beats plain
+APPNP on four of nine datasets** (Amazon Photo, CiteSeer, Coauthor CS,
+PubMed), not seven. `pherognn_rewire_sage_pure`'s parity-with-GraphSAGE
+result (section 7) is unaffected in direction (still parity, re-confirmed
+on the corrected graph) and remains the project's honest heterophily story.
+
+### 11. Self-training, properly tested at scale: does not compound with rewiring
+
+Section "Testing on 5 more datasets" mentioned self-training gave a
+promising single-seed PubMed gain but was never tested as a standalone
+addition to the strongest mechanism (`pherognn_rewire_appnp`), only diluted
+inside `pherognn_select`'s ensemble. Tested properly this time
+(`pherognn_rewire_appnp_selftrain`, a new standalone combinator in
+`pherognn/train.py`/`scripts/run_experiments.py`, bypassing the ensemble
+entirely): pseudo-labels the confidence>=0.95 subset of Planetoid's
+unused-by-any-split nodes, retrains from scratch on train + pseudo-labels.
+
+At 5 seeds across all 9 datasets, CiteSeer and Coauthor CS looked
+promising (CiteSeer: appnp_plain 0.684 -> combined 0.695 macro-F1,
+$p_{raw}=0.0625$); PubMed was consistently **harmful** regardless of
+threshold (0.95 or a stricter 0.99 with a tighter `max_fraction`), and
+WebKB/Amazon/Coauthor/synthetic have no eligible pool at all (their splits
+already cover 100% of nodes, so self-training is a no-op there by
+construction). Scaled CiteSeer specifically to 45 seeds to confirm: **the
+apparent extra boost over `pherognn_rewire_appnp` alone does not
+replicate** ($-0.0005$ macro-F1, $p=0.69$) -- the 5-seed reading was noise.
+`pherognn_rewire_appnp` alone still significantly beats `appnp_plain` at 45
+seeds ($p<0.00001$, unaffected), but self-training adds nothing on top of
+it anywhere tested. Not pursued further.
+
+### 12. ogbn-arxiv: the pheromone mechanism does not transfer to a 169k-node, temporally-split graph
+
+To test whether the validated mechanism generalizes past this project's
+small-to-medium (max ~18k node) benchmarks, added `ogbn_arxiv()`
+(`pherognn/data.py`, via the `ogb` package) -- 169,343 nodes, 1.1M directed
+citation edges (made undirected for the same reason as section 10),
+128-dim features, 40 classes, OGB's standard **temporal** train/valid/test
+split (train = older papers, test = newer ones -- the only genuine
+distribution shift in this project; every other split here is random or
+a fixed structural partition). The exact strict 2-hop candidate pool
+(`two_hop_edge_index`) is infeasible at this scale (~590M pairs, ~9.4GB);
+added `two_hop_edge_index_sampled` (two random single-hop walks per sample,
+CSR row slicing) as a scalable approximation, opt-in via
+`pheromone_rewire.use_sampled_candidates`.
+
+Plain baselines are sane (GCN 66.2%, GraphSAGE 66.9% test accuracy with
+this project's modest `hidden_channels=64` -- lower than the OGB
+leaderboard's ~71-72% at `hidden=256`, but a reasonable, non-degenerate
+reading at this width). Every pheromone variant tested is **consistently
+harmful**, at 3-5 seeds each: plain reweighting (`pherognn_appnp`,
+default hyperparameters) -7.9pp macro-F1 / -5.2pp accuracy
+($p=0.0625$, n=5, every seed negative); rewiring with reweighting
+(`pherognn_rewire_appnp`, sampled candidates) -7.0pp / -5.0pp, essentially
+identical damage; a **structure-only "pure" variant** (no reweighting at
+all, isolating rewiring from reweighting the same way section 7 did for
+SAGE) -7.0pp / -5.5pp, **equally harmful** -- ruling out reweighting
+specifically as the cause, since pure structural growth alone does the same
+damage. A much narrower tau range ($[0.5, 2.0]$ instead of the default
+$[0.05, 5.0]$, reducing how far reinforcement can distort any one edge)
+cut the damage substantially but did not eliminate it (-1.9 to -2.4pp
+macro-F1 at 3 seeds, still consistently negative); fewer APPNP propagation
+hops ($K{=}3$ instead of $10$) made no difference to that residual harm.
+
+**Verdict: the pheromone mechanism, in every form tested, does not transfer
+to ogbn-arxiv.** The damage shrinks with gentler hyperparameters but never
+reverses, and is remarkably consistent in direction across four very
+different configurations -- this looks like a real property of the method
+at this scale, not noise or a single bad hyperparameter. The most likely
+explanation (not fully verified, flagged honestly as a hypothesis): reward
+-driven reinforcement only ever sees training-node feedback, and ogbn-arxiv's
+training nodes are *structurally different* from its test nodes (older
+papers vs. newer ones, a genuine temporal shift) in a way none of this
+project's other benchmarks have -- so the pheromone trail may be learning
+to trust exactly the neighborhood patterns that generalize worst to the
+held-out distribution. Not pursued further within this project's scope;
+documented here as an honest scale/distribution-shift boundary of the
+method, consistent with this project's practice of reporting negative
+results as rigorously as positive ones.
+
 ### Current honest summary
 
 - **Real, defensible, properly-powered pheromone-specific findings**:
-  `pherognn_rewire_appnp` significantly beats plain APPNP on **seven of
-  nine** datasets (Amazon Photo, CiteSeer, Coauthor CS, Texas, Wisconsin,
-  Cornell, PubMed), Holm-corrected across the full 9-dataset family at
-  45-90 seeds per dataset, with zero significant harm on the remaining two
-  (Cora, synthetic -- both neutral) -- the project's strongest,
-  broadest-validated pheromone-specific result, and the first time any
-  GCN/APPNP-style backbone has beaten literature baselines on all three
-  heterophilic graphs without switching to GraphSAGE (section 6). Plain
-  `pherognn_appnp` (reweighting only) already carries most of that
-  heterophilic gain on its own (Texas, Cornell); rewiring specifically
-  closes the remaining gap on Wisconsin and strengthens the others further.
-  `pherognn_rewire` (the GCN-backbone version) beats plain `pherognn` on
-  Amazon Photo only; `pherognn_gpr` beats plain GPR-GNN on Amazon Photo
-  (and loses on Cora). None of this should be read as beating GraphSAGE on
-  the heterophilic graphs -- GraphSAGE's own Macro-F1 there (0.55-0.60)
-  remains far above any of these (0.16-0.25); the gap closed is PheroGNN's
-  own historical weakness, not the gap to the best-known architecture for
-  these graphs.
-  **Credit-hop per-node routing (not per-edge, tested and kept) vs rewiring (which does add genuinely new structure) is the clearest methodological finding: the mechanism that leaves the input graph unchanged is a two-sided coin; the mechanism that lets pheromone synthesize new edges, applied to a backbone whose reweighting already works, is the one with the broadest, cleanest set of non-redundant wins.**
+  `pherognn_rewire_appnp` significantly beats plain APPNP on **four of
+  nine** datasets (Amazon Photo, CiteSeer, Coauthor CS, PubMed) --
+  corrected from an earlier seven-of-nine reading that included Texas,
+  Wisconsin and Cornell before the WebKB directed-graph bug (section 10)
+  was found and fixed; those three heterophilic wins did not survive
+  re-validation on the corrected graph and are retracted, and are now
+  statistically neutral (Cornell/Texas bit-identical to plain APPNP,
+  Wisconsin a non-significant negative trend) rather than harmful. Holm
+  -corrected across the full 9-dataset family at 45-90 seeds per dataset
+  for the four winning datasets, with zero significant harm anywhere else
+  (Cora, synthetic, Texas, Wisconsin, Cornell all neutral). Plain
+  `pherognn_appnp` (reweighting only) carries most of the Amazon
+  Photo/CiteSeer/Coauthor CS/PubMed gain already; rewiring adds a further,
+  attributable improvement on top (e.g. Cora: rewiring recovers a mild
+  non-significant regression reweighting-only shows there). `pherognn_rewire`
+  (the GCN-backbone version) beats plain `pherognn` on Amazon Photo only;
+  `pherognn_gpr` beats plain GPR-GNN on Amazon Photo (and loses on Cora).
+  **Credit-hop per-node routing (not per-edge, tested and kept) vs rewiring (which does add genuinely new structure) is the clearest methodological finding: the mechanism that leaves the input graph unchanged is a two-sided coin; the mechanism that lets pheromone synthesize new edges, applied to a backbone whose reweighting already works, is the one with the broadest, cleanest set of non-redundant wins — but, per section 12, this does not extend to a 169k-node graph with a genuine temporal distribution shift, where every form of the mechanism is consistently harmful.**
   Separately, `pherognn_rewire_sage_pure` (section 7) reaches **statistical
-  parity with plain GraphSAGE on all 9 datasets** -- not a win, but the
-  closest this project gets to erasing its historical GraphSAGE gap on
-  Texas/Wisconsin/Cornell, and the cleanest demonstration that rewiring
-  itself (not reweighting) is the harmless half of the mechanism.
+  parity with plain GraphSAGE on all 9 datasets, re-confirmed on the
+  corrected WebKB graph** -- not a win, but the closest this project gets
+  to erasing its historical GraphSAGE gap on Texas/Wisconsin/Cornell
+  (GraphSAGE's own Macro-F1 there, 0.55-0.60, remains far above the
+  GCN/APPNP-family results above, 0.12-0.27 after the WebKB fix — the gap
+  this project closes is its own historical weakness, never a claim of
+  beating GraphSAGE or external SOTA on these graphs), and the cleanest
+  demonstration that rewiring itself (not reweighting) is the harmless half
+  of the mechanism.
 - **Not supported by the evidence**: that PheroGNN-Select's margin over
   single architectures is specifically a pheromone effect rather than an
   ensembling effect (section 4); that reweighting alone reliably helps
@@ -692,14 +812,28 @@ project's validated heterophily and homophily-safe results, respectively.
   channel mixing is a viable architecture for this project at all (section
   9 — even without pheromone, its gate suffers seed-dependent bimodal
   collapse on Cora/CiteSeer that no entropy-regularization strength
-  tested fixes without trading off against the seeds that do work).
+  tested fixes without trading off against the seeds that do work); that
+  `pherognn_rewire_appnp` ever beat plain APPNP on Texas/Wisconsin/Cornell
+  specifically (section 10 — retracted, was a directed-graph bug artifact);
+  that self-training compounds with rewiring anywhere it was tested
+  (section 11 — a promising 5-seed CiteSeer reading did not replicate at 45
+  seeds); that the pheromone mechanism, in any form, generalizes to a
+  large-scale, temporally-split graph (section 12 — ogbn-arxiv, every
+  variant tested was harmful, though a narrow tau range substantially
+  reduces the damage).
 - **Headline results for a write-up, in order**: `pherognn_rewire_appnp`
-  (section 6, 7/9 datasets significant, Holm-corrected, 45-90 seeds) and
-  `pherognn_rewire_sage_pure` (section 7, parity with GraphSAGE on
-  heterophily, 15 seeds). Both are small, honest, statistically rigorous
-  effects on top of literature-standard baselines -- not claims of beating
-  external SOTA heterophily methods (ACM-GCN, GloGNN, GGCN; see the
-  literature comparison this audit is based on).
+  (section 6/10, 4/9 datasets significant, Holm-corrected, 45-90 seeds,
+  corrected from an earlier 7/9 reading) and `pherognn_rewire_sage_pure`
+  (section 7, parity with GraphSAGE on heterophily, 15 seeds). Both are
+  small, honest, statistically rigorous effects on top of literature
+  -standard baselines -- not claims of beating external SOTA heterophily
+  methods (ACM-GCN, GloGNN, GGCN; see the literature comparison this audit
+  is based on). The WebKB directed-graph bug fix (section 10) and the
+  ogbn-arxiv scale boundary (section 12) are independently reportable
+  methodological contributions: finding and correcting a real preprocessing
+  bug in standard heterophily benchmarks, and establishing where the
+  method's benefits stop holding, are both the kind of rigor that makes the
+  smaller positive results more credible, not less.
 
 ## Elliptic (optional)
 

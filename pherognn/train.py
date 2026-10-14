@@ -117,6 +117,21 @@ def train_one(model, data, cfg):
         history.append(epoch_record)
 
         score = validation[experiment_cfg["selection_metric"]]
+        # Opt-in warmup (default 0, zero risk to every already-validated
+        # result): on tiny, noisy validation sets (Texas/Wisconsin/Cornell,
+        # ~30-60 val nodes), a lucky random-init epoch can post the best
+        # val score within the first 1-5 epochs and then never be beaten,
+        # freezing model selection before any epoch-dependent mechanism
+        # (pheromone accumulation, rewiring) has had time to do anything --
+        # confirmed empirically (plain APPNP's best_epoch averaged 2.5/400
+        # on Texas). min_epoch simply withholds checkpointing until training
+        # has had a fair chance to develop, identically for every model.
+        min_epoch = experiment_cfg.get("min_epoch_for_selection", 0)
+        if epoch < min_epoch:
+            # Still warming up: no checkpointing, and patience does not
+            # accrue either, so a lucky/unlucky early epoch cannot burn
+            # through the patience budget before the warmup even ends.
+            continue
         if np.isfinite(score) and score > best_score:
             best_score = score
             best_state = deepcopy(model) if dynamic_structure else deepcopy(model.state_dict())
