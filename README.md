@@ -533,6 +533,126 @@ if resumed. The APPNP result (seven of nine) remains the project's
 headline finding; GPR's is a weaker, dataset-narrower echo of the same
 "rewiring compounds with an already-working backbone" idea.
 
+### 7. Closing the SAGE heterophily gap: PheroRewireSAGE "pure"
+
+Section 5 found `pherognn_rewire_sage` (rewiring + reweighting) loses to
+plain GraphSAGE everywhere, inheriting `pherognn_sage`'s reweighting harm.
+A follow-up isolates the two mechanisms: `reweight_active_edges=False`
+(new flag on `_PheroRewireBase`) freezes active-edge message weight at
+1.0 regardless of tau, so `pherognn_rewire_sage_pure` only grows the
+graph via the scout trail -- it never reweights a single edge.
+
+At 15 seeds across all 9 datasets (`configs/final_rewire_sage_pure_full.yaml`,
+compared against GraphSAGE on the 5 common seeds from
+`configs/final_rewire_sage_pure_pilot.yaml`), the result is **statistical
+parity with plain GraphSAGE on every dataset, both directions** -- no
+difference clears even the raw (pre-Holm) p<0.05 threshold anywhere:
+
+| Dataset | diff (macro-F1) | p_raw |
+|---|---|---|
+| Amazon Photo | +0.0018 | 0.625 |
+| CiteSeer | +0.0057 | 0.188 |
+| Coauthor CS | +0.0011 | 0.625 |
+| Cora | +0.0053 | 0.438 |
+| Cornell | -0.0001 | 1.000 |
+| PubMed | -0.0049 | 0.188 |
+| synthetic | -0.0234 | 0.250 |
+| Texas | +0.0178 | 0.625 |
+| Wisconsin | -0.0340 | 0.250 |
+
+This is the practical headline for heterophily: pure structural growth
+(no reweighting) closes PheroGNN's historic gap to GraphSAGE (previously
+0.13-0.23 macro-F1 vs SAGE's 0.55-0.60 on Texas/Wisconsin/Cornell) almost
+entirely by *becoming statistically indistinguishable from it*, rather
+than by beating it. It does not beat GraphSAGE anywhere; it stops losing
+to it everywhere. Reweighting (section 5's `pherognn_rewire_sage`) is
+confirmed as the specific, isolated source of SAGE's loss, not rewiring
+itself.
+
+### 8. PheroRewireFAGCN: the one backbone built for heterophily doesn't help
+
+FAGCN (Frequency Adaptive GCN) is, unlike every other backbone in this
+project, purpose-built for heterophily (a learned per-edge low/high-pass
+gate). If any backbone should let rewiring shine on Texas/Wisconsin/
+Cornell, it should be this one. Tested both with reweighting
+(`pherognn_rewire_fagcn`) and with the same structure-only "pure" flag as
+section 7 (`pherognn_rewire_fagcn_pure`), 5 seeds across all 9 datasets
+(`configs/final_rewire_fagcn_pilot.yaml`):
+
+| Dataset | fagcn_plain | pherognn_rewire_fagcn_pure | graphsage |
+|---|---|---|---|
+| Texas | 0.1927 | 0.1927 | 0.5036 |
+| Wisconsin | 0.3173 | 0.3412 | 0.6290 |
+| Cornell | 0.2598 | 0.3194 | 0.4789 |
+
+Neither variant moves the needle: `fagcn_plain`'s own ceiling on Texas/
+Wisconsin/Cornell (macro-F1 0.19-0.32) sits far below GraphSAGE's
+(0.48-0.63), and nothing pheromone-related -- reweighting or rewiring --
+can rescue a backbone whose plain baseline is this far behind to begin
+with. (On Cora/PubMed/synthetic, where FAGCN's plain baseline is
+competitive, the pure variant is neutral-to-slightly-positive over plain
+FAGCN, consistent with section 7's pattern, but this does not compensate
+for the heterophily failure.) FAGCN is not pursued further; section 7's
+SAGE-pure result remains the project's best heterophily outcome.
+
+### 9. PheroACM: a principled architecture that doesn't survive its own gate (negative result)
+
+Inspired directly by ACM-GCN (Luan et al., NeurIPS 2022) -- the strongest
+heterophily method found in the literature review, reporting +2 to +27.5
+points over baseline GNNs on Texas/Wisconsin/Cornell -- `PheroACMConv`
+mixes a low-pass (GCN-style), high-pass (`I - normalized adjacency`), and
+identity channel per node via a learned softmax gate, with the project's
+per-node pheromone trail fed into that gate as an extra signal (rather
+than reweighting edges, which section 3 already showed is
+neutral-to-harmful on every mean/learned-aggregation backbone).
+
+This went through several rounds of whack-a-mole debugging, each fixing
+one dataset while breaking another: a low-pass-biased gate-bias
+initialization (fixed Cora's gate collapsing to 91% high-pass -- exactly
+wrong for a homophilic graph -- but not CiteSeer's); a softmax
+temperature and a degree-based gate feature (each fixed one dataset,
+broke Cora); input-feature dropout before the shared encoder, matching
+the pattern already used by `PheroGCNII`/`PheroFAGCN` elsewhere in the
+codebase (recovered Cora/CiteSeer on a single seed); and an entropy
+regularizer on the gate's output (`auxiliary_loss()`, added generically
+via `train_one()`'s `hasattr(model, "auxiliary_loss")` hook).
+
+**None of it survives a proper 5-seed re-check.** With the input-dropout
+fix and `entropy_weight=0.01` (`configs/final_acm_pilot.yaml`), Cora and
+CiteSeer show **bimodal, seed-dependent gate collapse**, not a mild
+regression:
+
+| Dataset | model | seed 0-2 macro-F1 | seed 3-4 macro-F1 |
+|---|---|---|---|
+| Cora | acm_plain | 0.78, 0.79, 0.80 | 0.34, 0.25 |
+| CiteSeer | acm_plain | 0.23, 0.21, 0.65 | 0.21, 0.53 |
+
+Some seeds find the correct, GCN-competitive low-pass-dominant solution;
+others collapse onto the wrong channel and never escape, dragging the
+5-seed mean macro-F1 to 0.59 (Cora) and 0.36 (CiteSeer) -- both well
+below plain GCN (0.81, 0.68). A follow-up raised `entropy_weight` to 0.15
+(`configs/acm_entropy_diag.yaml`) to test whether stronger regularization
+reliably prevents the collapse; it made every seed worse, including the
+ones that previously succeeded (Cora mean macro-F1 dropped further to
+0.38). This is the key diagnosis: **entropy regularization is directly in
+tension with the correct answer on homophilic graphs**, where the right
+gate behavior genuinely *is* a confident (low-entropy) low-pass collapse
+-- penalizing low entropy generically fights the one collapse we want,
+not just the ones we don't, so there is no single `entropy_weight` that
+fixes this without hurting something else. This is a different failure
+mode from every prior Phero* result in this project (sections 2-3): not
+"pheromone doesn't help here," but "the base architecture (`acm_plain`,
+no pheromone at all) is seed-unstable on exactly the two benchmarks it
+must not regress on."
+
+**Verdict: PheroACM is not pursued further.** The project's
+reimplementation of ACM-style channel mixing does not reach the stability
+of the published method on Cora/CiteSeer, and chasing it with more
+dataset-specific hyperparameter patches would repeat the same
+whack-a-mole pattern that already failed three times. Sections 7
+(`pherognn_rewire_sage_pure`) and 6 (`pherognn_rewire_appnp`) remain the
+project's validated heterophily and homophily-safe results, respectively.
+
 ### Current honest summary
 
 - **Real, defensible, properly-powered pheromone-specific findings**:
@@ -555,12 +675,31 @@ headline finding; GPR's is a weaker, dataset-narrower echo of the same
   own historical weakness, not the gap to the best-known architecture for
   these graphs.
   **Credit-hop per-node routing (not per-edge, tested and kept) vs rewiring (which does add genuinely new structure) is the clearest methodological finding: the mechanism that leaves the input graph unchanged is a two-sided coin; the mechanism that lets pheromone synthesize new edges, applied to a backbone whose reweighting already works, is the one with the broadest, cleanest set of non-redundant wins.**
+  Separately, `pherognn_rewire_sage_pure` (section 7) reaches **statistical
+  parity with plain GraphSAGE on all 9 datasets** -- not a win, but the
+  closest this project gets to erasing its historical GraphSAGE gap on
+  Texas/Wisconsin/Cornell, and the cleanest demonstration that rewiring
+  itself (not reweighting) is the harmless half of the mechanism.
 - **Not supported by the evidence**: that PheroGNN-Select's margin over
   single architectures is specifically a pheromone effect rather than an
   ensembling effect (section 4); that reweighting alone reliably helps
   mean-aggregation backbones (section 3 — it is often actively harmful);
   that PheroSAGE / PheroSAGE-heuristic's prior heterophily results were a
-  pheromone effect (section 2 — they were architecture/attention only).
+  pheromone effect (section 2 — they were architecture/attention only);
+  that FAGCN, the one backbone purpose-built for heterophily, benefits
+  from either reweighting or rewiring (section 8 — its own plain baseline
+  is already too far behind GraphSAGE); that PheroACM's ACM-GCN-style
+  channel mixing is a viable architecture for this project at all (section
+  9 — even without pheromone, its gate suffers seed-dependent bimodal
+  collapse on Cora/CiteSeer that no entropy-regularization strength
+  tested fixes without trading off against the seeds that do work).
+- **Headline results for a write-up, in order**: `pherognn_rewire_appnp`
+  (section 6, 7/9 datasets significant, Holm-corrected, 45-90 seeds) and
+  `pherognn_rewire_sage_pure` (section 7, parity with GraphSAGE on
+  heterophily, 15 seeds). Both are small, honest, statistically rigorous
+  effects on top of literature-standard baselines -- not claims of beating
+  external SOTA heterophily methods (ACM-GCN, GloGNN, GGCN; see the
+  literature comparison this audit is based on).
 
 ## Elliptic (optional)
 
