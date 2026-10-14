@@ -1390,8 +1390,20 @@ class _PheroRewireBase(nn.Module):
                  promote_every=25, promote_warmup=30, promote_cap_fraction=0.02,
                  promote_threshold_margin=0.3,
                  demote_cap_fraction=0.0, demote_threshold_margin=0.1,
-                 reweight_active_edges=True, use_pheromone=True):
+                 reweight_active_edges=True, use_pheromone=True,
+                 random_promotion=False):
         super().__init__()
+        # True: ablates the ACO *selection* mechanism itself, holding the
+        # promotion schedule/cap and candidate pool identical -- every
+        # `promote_every` epochs, promote a uniformly random sample of the
+        # remaining candidate pool (same cap size as pheromone-guided
+        # promotion would use) instead of the highest-tau_candidate ones.
+        # Isolates "does adding ANY new 2-hop structure help" from "does
+        # adding PHEROMONE-SELECTED 2-hop structure help" -- the control a
+        # genuine ACO claim needs and that no other variant in this project
+        # tests. Always paired with reweight_active_edges=False so the only
+        # difference from the "pure" variant is which candidates get added.
+        self.random_promotion = bool(random_promotion)
         self.dropout = float(dropout)
         self.tau_eps = float(tau_eps)
         # False: every active edge (original 1-hop or promoted alike) is
@@ -1493,27 +1505,30 @@ class _PheroRewireBase(nn.Module):
         # a few hops through the ACTIVE graph (never touches val/test
         # labels), scoring each candidate by whether it would connect two
         # regions the model is confident AND class-consistent about.
-        field = reward_node.clone()
-        cur = reward_node
-        active_src, active_dst = self.active_edge_index[0], self.active_edge_index[1]
-        for hop in range(1, self.candidate_propagation_hops + 1):
-            cur = scatter(cur[active_src], active_dst, dim=0, dim_size=num_nodes, reduce="mean")
-            field = field + (self.credit_decay ** hop) * cur
+        # Skipped entirely under random_promotion: _promote() ignores
+        # tau_candidate there, so this scoring would be unused compute.
+        if not self.random_promotion:
+            field = reward_node.clone()
+            cur = reward_node
+            active_src, active_dst = self.active_edge_index[0], self.active_edge_index[1]
+            for hop in range(1, self.candidate_propagation_hops + 1):
+                cur = scatter(cur[active_src], active_dst, dim=0, dim_size=num_nodes, reduce="mean")
+                field = field + (self.credit_decay ** hop) * cur
 
-        pred = logits.argmax(dim=-1)
-        csrc, cdst = self.candidate_edge_index[0], self.candidate_edge_index[1]
-        agree = torch.where(
-            pred[csrc] == pred[cdst],
-            torch.ones_like(field[csrc]), -torch.ones_like(field[csrc]),
-        )
-        candidate_reward = field[csrc] * field[cdst] * agree
+            pred = logits.argmax(dim=-1)
+            csrc, cdst = self.candidate_edge_index[0], self.candidate_edge_index[1]
+            agree = torch.where(
+                pred[csrc] == pred[cdst],
+                torch.ones_like(field[csrc]), -torch.ones_like(field[csrc]),
+            )
+            candidate_reward = field[csrc] * field[cdst] * agree
 
-        if self.candidate_evaporation_rate > 0:
-            self.tau_candidate.mul_(1.0 - self.candidate_evaporation_rate).add_(
-                self.candidate_evaporation_rate * self.candidate_tau0)
-        if self.candidate_reinforcement_rate > 0:
-            self.tau_candidate.add_(self.candidate_reinforcement_rate * candidate_reward)
-        self.tau_candidate.clamp_(self.tau_min, self.tau_max)
+            if self.candidate_evaporation_rate > 0:
+                self.tau_candidate.mul_(1.0 - self.candidate_evaporation_rate).add_(
+                    self.candidate_evaporation_rate * self.candidate_tau0)
+            if self.candidate_reinforcement_rate > 0:
+                self.tau_candidate.add_(self.candidate_reinforcement_rate * candidate_reward)
+            self.tau_candidate.clamp_(self.tau_min, self.tau_max)
 
         # 3) promotion: the scouts have converged -- make the strongest
         # shortcuts part of the real message-passing graph.
@@ -1543,13 +1558,19 @@ class _PheroRewireBase(nn.Module):
         self._num_demoted += int(weak.numel())
 
     def _promote(self):
-        eligible = (self.tau_candidate > self.promote_threshold).nonzero(as_tuple=True)[0]
-        if eligible.numel() == 0:
-            return
         cap = max(1, int(self.promote_cap_fraction * self.active_edge_index.size(1)))
-        if eligible.numel() > cap:
-            top = self.tau_candidate[eligible].topk(cap).indices
-            eligible = eligible[top]
+        if self.random_promotion:
+            pool = self.candidate_edge_index.size(1)
+            if pool == 0:
+                return
+            eligible = torch.randperm(pool, device=self.tau.device)[:cap]
+        else:
+            eligible = (self.tau_candidate > self.promote_threshold).nonzero(as_tuple=True)[0]
+            if eligible.numel() == 0:
+                return
+            if eligible.numel() > cap:
+                top = self.tau_candidate[eligible].topk(cap).indices
+                eligible = eligible[top]
 
         promoted_edges = self.candidate_edge_index[:, eligible]
         promoted_tau = torch.full(
@@ -2089,7 +2110,7 @@ def build_model(name, data, cfg):
 
     if name in {"pherognn_rewire", "pherognn_rewire_sage", "pherognn_rewire_sage_pure",
                 "pherognn_rewire_prune", "pherognn_rewire_appnp", "pherognn_rewire_appnp_aggressive",
-                "pherognn_rewire_appnp_pure", "pherognn_rewire_gpr",
+                "pherognn_rewire_appnp_pure", "pherognn_rewire_appnp_random", "pherognn_rewire_gpr",
                 "pherognn_rewire_fagcn", "pherognn_rewire_fagcn_pure"}:
         # "_aggressive" reads a separate promotion-hyperparameter block (same
         # pheromone/tau0 etc. as the validated recipe, just a faster-growing
@@ -2137,11 +2158,14 @@ def build_model(name, data, cfg):
             demote_threshold_margin=rewire_cfg.get("demote_threshold_margin", 0.1),
             reweight_active_edges=(name not in {
                 "pherognn_rewire_sage_pure", "pherognn_rewire_fagcn_pure", "pherognn_rewire_appnp_pure",
+                "pherognn_rewire_appnp_random",
             }),
+            random_promotion=(name == "pherognn_rewire_appnp_random"),
         )
         if name in {"pherognn_rewire_sage", "pherognn_rewire_sage_pure"}:
             return PheroRewireSAGE(*common, **rewire_kwargs)
-        if name in {"pherognn_rewire_appnp", "pherognn_rewire_appnp_aggressive", "pherognn_rewire_appnp_pure"}:
+        if name in {"pherognn_rewire_appnp", "pherognn_rewire_appnp_aggressive", "pherognn_rewire_appnp_pure",
+                    "pherognn_rewire_appnp_random"}:
             return PheroRewireAPPNP(
                 *common, K=rewire_cfg.get("K", 10),
                 appnp_alpha=rewire_cfg.get("appnp_alpha", 0.1), **rewire_kwargs)

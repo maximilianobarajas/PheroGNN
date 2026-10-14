@@ -817,6 +817,40 @@ better" or "reweighting is better" alone -- it is the first result in this
 project that cleanly separates *when* each half of the mechanism is the
 right one to use, rather than finding one global winner.
 
+**Scope limits on this section, stated plainly rather than discovered by a
+reviewer:**
+- *Single large-scale dataset.* Every claim about "scale + distribution
+  shift" rests on ogbn-arxiv alone. A second large graph with a genuine
+  non-random split (`ogbn-products`, sales-rank split; `ogbn-proteins`,
+  species split) would make the scale claim a pattern instead of a single
+  data point. Not attempted: this project's GPU has 8GB of VRAM, and both
+  are 1-2 orders of magnitude denser than arxiv by edge count
+  (`ogbn-products` alone has ~61.8M edges vs. arxiv's 2.3M) -- full-batch
+  training the way every model in this project is written would need
+  far more memory than that for even a single forward/backward pass, and
+  the dynamic-rewiring mechanism (`_PheroRewireBase`: a candidate pool and
+  an active edge set that both change shape across epochs) was never
+  designed for mini-batch/neighbor-sampling training. Adapting it correctly
+  is a real engineering project of its own, not a config change, and doing
+  it hastily risks exactly the kind of silent bug this project has twice
+  now spent a full investigation finding and fixing (sections 10, 12). Left
+  as an explicit limitation rather than attempted under time pressure.
+- *Hyperparameter search occurred on the same dataset later reported on.*
+  The tau range, K (APPNP hops), `use_sampled_candidates`/
+  `candidate_samples_per_node`, and `min_epoch_for_selection` were all
+  explored on ogbn-arxiv before the final `pherognn_rewire_appnp_pure`
+  configuration was fixed and scaled to 30 seeds. None of that search
+  touched the winning configuration's own hyperparameters (it uses the
+  same `pheromone_rewire` defaults validated earlier on the 9-dataset
+  family, section 6) -- what was tuned were *other* variants that turned
+  out not to work (reweighted rewiring at various tau ranges/K, all
+  harmful) -- but the search and the final report both happened on the
+  same train/valid/test split, which is a real (if partial) multiple
+  -comparisons risk that a from-scratch confirmatory run on fresh data
+  would remove entirely. The 30-seed sweep itself is clean (fixed config,
+  seeds not touched during search), which is the main mitigation available
+  without a second dataset.
+
 ### Current honest summary
 
 - **The project's strongest single result**: on ogbn-arxiv (169k nodes,
