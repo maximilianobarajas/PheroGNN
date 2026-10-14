@@ -758,17 +758,24 @@ version, which is why the two readings matched. Fixed (both methods now
 gate on the flag like the rest of the family), and the pure variant was
 re-run.
 
-**With the fix, pure structural rewiring is a clean, substantial win.** At
-15 seeds (`configs/ogbn_arxiv_rewire_pure_pilot.yaml` + `_pure_scale.yaml`),
-`pherognn_rewire_appnp_pure` beats `appnp_plain`:
+**With the fix, pure structural rewiring is a clean, substantial win --
+and it strengthens, not weakens, on scaling up.** First read at 15 seeds
+(`configs/ogbn_arxiv_rewire_pure_pilot.yaml` + `_pure_scale.yaml`):
+15/15 seeds won on macro-F1 ($+0.0187$, $p=0.00006$), 12/15 on accuracy
+($+0.0044$, $p=0.023$). Scaled to 30 seeds (`_pure_scale2.yaml`, following
+this project's standard practice of growing seeds to confirm a real-looking
+effect) to check this wasn't a lucky draw:
 
 | Metric | appnp_plain | pure (fixed) | diff | wins | $p$ |
 |---|---|---|---|---|---|
-| macro-F1 | 0.3449 | 0.3636 | **+0.0187** | **15/15** | **0.00006** |
-| accuracy | 0.6572 | 0.6616 | +0.0044 | 12/15 | 0.023 |
+| macro-F1 | 0.3456 | 0.3641 | **+0.0185** | **30/30** | **$p<10^{-8}$** |
+| accuracy | 0.6581 | 0.6632 | +0.0051 | 24/30 | 0.00021 |
 
-Every single one of 15 seeds improves macro-F1 -- the cleanest, most
-consistent result in this entire project, on the largest graph by two
+**Every single one of 30 seeds improves macro-F1** -- a perfect sweep, the
+$p$-value at its theoretical floor for a paired test at this $n$ -- and
+accuracy's significance *tightened* on scaling (0.023 -> 0.00021), the
+opposite of what a noise-driven reading would do. This is the cleanest,
+most consistent result in this entire project, on the largest graph by two
 orders of magnitude and the only one with a genuine train/test distribution
 shift. 739,774 edges get promoted into the active graph (confirmed via
 `num_promoted_edges`, +32% over the original 2.3M), so this is real
@@ -784,20 +791,21 @@ instead helps.
 reweighting is the risky half" finding generalizes to a 169k-node graph
 with genuine distribution shift -- and here, unlike anywhere else in this
 project, pure rewiring does not just match the baseline, it significantly
-beats it.** This is now the project's single strongest statistical result
-(lower $p$, more consistent win rate, than any Holm-corrected finding in
-sections 6 or 7), on the most realistic and largest-scale benchmark tested.
+beats it, with the single most statistically bulletproof margin of any
+result reported here.** This is the project's single strongest result, on
+the most realistic and largest-scale benchmark tested.
 
 ### Current honest summary
 
 - **The project's strongest single result**: on ogbn-arxiv (169k nodes,
   genuine temporal train/test split, section 12), `pherognn_rewire_appnp_pure`
   (pure structural rewiring, no reweighting) beats plain APPNP on macro-F1
-  in **15 of 15 seeds** ($p=0.00006$) and accuracy in 12/15 ($p=0.023$) --
-  tighter and more consistent than any Holm-corrected result elsewhere in
-  this project, on two orders of magnitude more nodes than anything else
-  tested, and the only benchmark here with a real distribution shift. Found
-  only after fixing a real bug (`PheroRewireAPPNP`/`PheroRewireGPR.forward`
+  in **30 of 30 seeds** (a perfect sweep, $p<10^{-8}$) and accuracy in 24/30
+  ($p=0.00021$) -- tighter and more consistent than any Holm-corrected
+  result elsewhere in this project, on two orders of magnitude more nodes
+  than anything else tested, and the only benchmark here with a real
+  distribution shift. Found only after fixing a real bug
+  (`PheroRewireAPPNP`/`PheroRewireGPR.forward`
   silently ignoring `reweight_active_edges`) that had made an earlier
   "pure" reading look just as harmful as reweighting itself.
 - **Real, defensible, properly-powered pheromone-specific findings**:
@@ -853,7 +861,7 @@ sections 6 or 7), on the most realistic and largest-scale benchmark tested.
   and significantly helps (section 12, corrected after fixing the
   `reweight_active_edges` bug described above).
 - **Headline results for a write-up, in order**: `pherognn_rewire_appnp_pure`
-  on ogbn-arxiv (section 12, 15/15 seeds win on macro-F1, $p=0.00006$, the
+  on ogbn-arxiv (section 12, 30/30 seeds win on macro-F1, $p<10^{-8}$, the
   project's single strongest result); `pherognn_rewire_appnp` on the
   standard 9-dataset family (section 6/10, 4/9 datasets significant,
   Holm-corrected, 45-90 seeds, corrected from an earlier 7/9 reading); and
