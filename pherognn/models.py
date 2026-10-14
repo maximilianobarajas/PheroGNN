@@ -1871,6 +1871,19 @@ class PheroACM(nn.Module):
         return self.node_tau
 
     def forward(self, x, edge_index):
+        # Dropout on the RAW input features (before lin_in), matching
+        # every other Phero* variant (PheroGCNII, PheroFAGCN) -- missing
+        # here originally. With high-dimensional sparse bag-of-words
+        # inputs (CiteSeer: 3703 features, Cora: 1433) and only ~120-140
+        # labeled train nodes, lin_in alone has enough capacity that the
+        # gate can route around the graph-smoothing channels entirely via
+        # the high-pass/identity paths and memorize through lin_in
+        # directly (confirmed: failure severity tracked input
+        # dimensionality almost exactly -- CiteSeer catastrophic, Cora
+        # bad, PubMed [500 features] only mildly reduced, Amazon
+        # Photo/Coauthor CS/Texas/Wisconsin/Cornell, all with far fewer
+        # or denser features, unaffected).
+        x = F.dropout(x, self.dropout, self.training)
         x = F.relu(self.lin_in(x))
         x = F.dropout(x, self.dropout, self.training)
         h = self.c1(x, edge_index, self.node_tau).relu()
