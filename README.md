@@ -851,6 +851,55 @@ reviewer:**
   seeds not touched during search), which is the main mitigation available
   without a second dataset.
 
+### 13. The control that was missing: pheromone-selected edges vs. the same number of random edges
+
+Section 12's result shows pure structural rewiring beats plain APPNP. It
+does not, by itself, show that *pheromone-guided selection* is doing
+anything -- a sceptical reading is "maybe any new 2-hop structure helps
+under temporal shift, and the ACO mechanism is irrelevant decoration."
+Added `pherognn_rewire_appnp_random` (`random_promotion` flag on
+`_PheroRewireBase`, `pherognn/models.py`) to close this gap: identical
+promotion schedule, identical cap size, identical candidate pool, but each
+promotion cycle draws a **uniformly random** sample of the remaining
+candidate pool instead of the highest-`tau_candidate` ones -- no scout
+trail is even computed in this mode. Ran head-to-head against
+`pherognn_rewire_appnp_pure` and `appnp_plain` on ogbn-arxiv, 15 seeds
+(`configs/ogbn_arxiv_random_control.yaml`); confirmed both variants promote
+essentially the same number of edges (pure: 731,866 mean; random: 735,938
+mean -- the schedule, not the selection rule, determines quantity).
+
+| Metric | comparison | mean diff | wins | $p_{holm}$ |
+|---|---|---|---|---|
+| macro-F1 | pure vs. plain | **+0.0186** | 15/15 | **0.00018** |
+| macro-F1 | random vs. plain | **+0.0061** | 15/15 | **0.00018** |
+| macro-F1 | pure vs. random | **+0.0125** | 15/15 | **0.00018** |
+| accuracy | pure vs. plain | +0.0043 | 12/15 | 0.077 |
+| accuracy | random vs. plain | +0.0009 | 9/15 | 0.561 |
+| accuracy | pure vs. random | +0.0034 | 12/15 | 0.077 |
+
+**Two findings, both needed for the full picture.** First: random 2-hop
+promotion *also* significantly beats plain APPNP on macro-F1 (15/15,
+$p_{holm}=0.00018$) -- so part of section 12's gain really is just "more
+structure helps under temporal shift," regardless of how it's chosen, and
+a paper claiming otherwise would be overclaiming. Second, and the reason
+this project's ACO framing survives the control: **pheromone-guided
+selection significantly beats random selection of the exact same quantity
+of edges** (macro-F1 +0.0125, 15/15 wins, $p_{holm}=0.00018$) -- more than
+double random's own margin over plain APPNP. The selection rule is not
+decoration; it captures roughly two-thirds of the total gain over plain
+APPNP, with random structural growth alone only capturing the remaining
+third. Accuracy tells a noisier but directionally identical story (pure >
+random > plain throughout, pure-vs-random $p_{holm}=0.077$, just short of
+significance at this $n$).
+
+**Verdict: section 12's headline needs this caveat to be defensible, and
+survives it.** "Pure rewiring beats APPNP on ogbn-arxiv" is not fully
+attributable to the ACO mechanism -- a real, significant fraction of it is
+just adding structure, which any method could do. But the mechanism adds a
+further, significant, non-redundant margin on top of that naive baseline,
+which is the specific claim an ACO-inspired method needs to support to be
+more than relabelled random graph augmentation.
+
 ### Current honest summary
 
 - **The project's strongest single result**: on ogbn-arxiv (169k nodes,
@@ -867,8 +916,15 @@ reviewer:**
   a universal "pure is better" result**: head-to-head on the four datasets
   below, `pure` is indistinguishable from plain APPNP and significantly
   *worse* than reweighting on Coauthor CS -- reweighting is the active
-  ingredient on smaller, i.i.d.-split graphs, pure structural growth is the
-  active ingredient on ogbn-arxiv's scale with a genuine temporal shift.
+  ingredient there, pure structural growth is the active ingredient on
+  ogbn-arxiv's scale with a genuine temporal shift. **Nor is it fully
+  attributable to the pheromone mechanism**: section 13's random-promotion
+  control shows randomly-selected 2-hop edges of the same quantity also
+  significantly beat plain APPNP (15/15, $p_{holm}=0.00018$) -- but
+  pheromone-guided selection significantly beats that random control too
+  (15/15, $p_{holm}=0.00018$, roughly double random's own margin), so the
+  ACO mechanism is responsible for a real, non-redundant share of the
+  total gain rather than all of it.
 - **Real, defensible, properly-powered pheromone-specific findings**:
   `pherognn_rewire_appnp` significantly beats plain APPNP on **four of
   nine** datasets (Amazon Photo, CiteSeer, Coauthor CS, PubMed) --
@@ -920,10 +976,19 @@ reviewer:**
   consistently harmful, though a narrow tau range substantially reduces the
   damage) — but *pure rewiring without reweighting* does generalize there,
   and significantly helps (section 12, corrected after fixing the
-  `reweight_active_edges` bug described above).
+  `reweight_active_edges` bug described above); that this ogbn-arxiv gain
+  is *entirely* a pheromone effect (section 13 — a significant fraction of
+  it is attributable to adding any same-quantity random structure, not
+  pheromone-guided selection specifically) — but that it is *purely*
+  structural-growth decoration with no pheromone-specific contribution is
+  also not supported: pheromone-guided selection significantly outperforms
+  the random control by roughly double its own margin over plain APPNP.
 - **Headline results for a write-up, in order**: `pherognn_rewire_appnp_pure`
   on ogbn-arxiv (section 12, 30/30 seeds win on macro-F1, $p<10^{-8}$, the
-  project's single strongest result); `pherognn_rewire_appnp` on the
+  project's single strongest result), with the random-promotion control
+  (section 13) showing pheromone-guided selection significantly outdoes a
+  same-size random edge addition (15/15, $p_{holm}=0.00018$) rather than
+  the gain being pure structural-growth decoration; `pherognn_rewire_appnp` on the
   standard 9-dataset family (section 6/10, 4/9 datasets significant,
   Holm-corrected, 45-90 seeds, corrected from an earlier 7/9 reading); and
   `pherognn_rewire_sage_pure` (section 7, parity with GraphSAGE on
