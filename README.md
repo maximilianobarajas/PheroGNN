@@ -720,7 +720,7 @@ replicate** ($-0.0005$ macro-F1, $p=0.69$) -- the 5-seed reading was noise.
 seeds ($p<0.00001$, unaffected), but self-training adds nothing on top of
 it anywhere tested. Not pursued further.
 
-### 12. ogbn-arxiv: reweighting is harmful at scale, but pure structural rewiring is the project's cleanest significant result
+### 12. ogbn-arxiv: which half of the mechanism helps depends on scale and distribution shift
 
 To test whether the validated mechanism generalizes past this project's
 small-to-medium (max ~18k node) benchmarks, added `ogbn_arxiv()`
@@ -795,6 +795,28 @@ beats it, with the single most statistically bulletproof margin of any
 result reported here.** This is the project's single strongest result, on
 the most realistic and largest-scale benchmark tested.
 
+**Is "pure" just better, full stop? No -- it is specifically the right
+choice for this large-scale, distribution-shifted regime, not a universal
+upgrade.** Re-ran `pherognn_rewire_appnp_pure` head-to-head against
+`pherognn_rewire_appnp` (with reweighting) on the four datasets where
+reweighting already wins (section 6/10: Amazon Photo, CiteSeer, Coauthor
+CS, PubMed), 15 seeds, exact (not sampled) 2-hop candidates
+(`configs/rewire_pure_vs_reweight.yaml`). The pattern **reverses**: `pure`
+is statistically indistinguishable from plain `appnp_plain` on all four
+($p_{holm}=1.0$ throughout -- the earlier reweighting-driven gain vanishes
+without reweighting), and reweighting significantly beats pure directly on
+Coauthor CS ($-0.0055$ macro-F1 for pure, $p_{holm}=0.003$) and trends the
+same way on Amazon Photo/CiteSeer. **The two mechanisms are not
+interchangeable; which one helps depends on the regime**: on these smaller,
+denser, i.i.d.-split graphs, reweighting itself is the active ingredient
+and pure structural growth alone captures none of the gain; on ogbn-arxiv's
+much larger graph with a genuine temporal split, reweighting is actively
+harmful and pure structural growth is what works. This is a more
+interesting and more defensible story for a write-up than either "pure is
+better" or "reweighting is better" alone -- it is the first result in this
+project that cleanly separates *when* each half of the mechanism is the
+right one to use, rather than finding one global winner.
+
 ### Current honest summary
 
 - **The project's strongest single result**: on ogbn-arxiv (169k nodes,
@@ -807,7 +829,12 @@ the most realistic and largest-scale benchmark tested.
   distribution shift. Found only after fixing a real bug
   (`PheroRewireAPPNP`/`PheroRewireGPR.forward`
   silently ignoring `reweight_active_edges`) that had made an earlier
-  "pure" reading look just as harmful as reweighting itself.
+  "pure" reading look just as harmful as reweighting itself. **This is not
+  a universal "pure is better" result**: head-to-head on the four datasets
+  below, `pure` is indistinguishable from plain APPNP and significantly
+  *worse* than reweighting on Coauthor CS -- reweighting is the active
+  ingredient on smaller, i.i.d.-split graphs, pure structural growth is the
+  active ingredient on ogbn-arxiv's scale with a genuine temporal shift.
 - **Real, defensible, properly-powered pheromone-specific findings**:
   `pherognn_rewire_appnp` significantly beats plain APPNP on **four of
   nine** datasets (Amazon Photo, CiteSeer, Coauthor CS, PubMed) --
