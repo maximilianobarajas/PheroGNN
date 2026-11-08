@@ -1391,8 +1391,19 @@ class _PheroRewireBase(nn.Module):
                  promote_threshold_margin=0.3,
                  demote_cap_fraction=0.0, demote_threshold_margin=0.1,
                  reweight_active_edges=True, use_pheromone=True,
-                 random_promotion=False):
+                 random_promotion=False, candidate_pool_on_cpu=False):
         super().__init__()
+        # True: candidate_edge_index/tau_candidate stay plain CPU tensors
+        # (never nn.Module buffers, so model.to(device) does not try to move
+        # them to the GPU) instead of being moved onto the GPU like every
+        # other dataset's modest candidate pool. Exists for ogbn-arxiv's
+        # exact strict-2-hop pool (~590M pairs, ~9.4GB) which does not fit
+        # in this project's 8GB GPU but fits comfortably in system RAM --
+        # the scout-trail scoring in update_pheromones() runs on CPU in
+        # this mode (only the num_nodes-sized reward field needs moving,
+        # not the giant candidate pool), and only the small per-cycle
+        # promoted slice ever crosses back onto the GPU's active graph.
+        self.candidate_pool_on_cpu = bool(candidate_pool_on_cpu)
         # True: ablates the ACO *selection* mechanism itself, holding the
         # promotion schedule/cap and candidate pool identical -- every
         # `promote_every` epochs, promote a uniformly random sample of the
@@ -1451,8 +1462,13 @@ class _PheroRewireBase(nn.Module):
 
         self.register_buffer("active_edge_index", edge_index.clone())
         self.register_buffer("tau", torch.full((edge_index.size(1),), self.tau0))
-        self.register_buffer("candidate_edge_index", edge_index_2hop.clone())
-        self.register_buffer("tau_candidate", torch.full((edge_index_2hop.size(1),), self.candidate_tau0))
+        if self.candidate_pool_on_cpu:
+            self.candidate_edge_index = edge_index_2hop.clone().cpu()
+            self.tau_candidate = torch.full(
+                (edge_index_2hop.size(1),), self.candidate_tau0, device="cpu")
+        else:
+            self.register_buffer("candidate_edge_index", edge_index_2hop.clone())
+            self.register_buffer("tau_candidate", torch.full((edge_index_2hop.size(1),), self.candidate_tau0))
         self._epoch = 0
         self._num_promoted = 0
         self._num_demoted = 0
@@ -1514,8 +1530,16 @@ class _PheroRewireBase(nn.Module):
             for hop in range(1, self.candidate_propagation_hops + 1):
                 cur = scatter(cur[active_src], active_dst, dim=0, dim_size=num_nodes, reduce="mean")
                 field = field + (self.credit_decay ** hop) * cur
-
             pred = logits.argmax(dim=-1)
+
+            # The candidate pool itself may be CPU-resident and far too
+            # large to ever move onto the GPU (see candidate_pool_on_cpu
+            # above) -- only the num_nodes-sized field/pred ever cross
+            # devices, never the candidate pool.
+            if self.candidate_pool_on_cpu:
+                field = field.detach().cpu()
+                pred = pred.detach().cpu()
+
             csrc, cdst = self.candidate_edge_index[0], self.candidate_edge_index[1]
             agree = torch.where(
                 pred[csrc] == pred[cdst],
@@ -1558,12 +1582,17 @@ class _PheroRewireBase(nn.Module):
         self._num_demoted += int(weak.numel())
 
     def _promote(self):
+        # Candidate pool/eligible-index bookkeeping always happens on
+        # candidate_edge_index's own device (CPU when candidate_pool_on_cpu),
+        # never self.tau's -- only the small promoted slice is moved onto
+        # the GPU's active graph, right before concatenation below.
+        pool_device = self.candidate_edge_index.device
         cap = max(1, int(self.promote_cap_fraction * self.active_edge_index.size(1)))
         if self.random_promotion:
             pool = self.candidate_edge_index.size(1)
             if pool == 0:
                 return
-            eligible = torch.randperm(pool, device=self.tau.device)[:cap]
+            eligible = torch.randperm(pool, device=pool_device)[:cap]
         else:
             eligible = (self.tau_candidate > self.promote_threshold).nonzero(as_tuple=True)[0]
             if eligible.numel() == 0:
@@ -1572,14 +1601,14 @@ class _PheroRewireBase(nn.Module):
                 top = self.tau_candidate[eligible].topk(cap).indices
                 eligible = eligible[top]
 
-        promoted_edges = self.candidate_edge_index[:, eligible]
+        promoted_edges = self.candidate_edge_index[:, eligible].to(self.active_edge_index.device)
         promoted_tau = torch.full(
             (eligible.numel(),), self.tau0, device=self.tau.device, dtype=self.tau.dtype)
         self.active_edge_index = torch.cat([self.active_edge_index, promoted_edges], dim=1)
         self.tau = torch.cat([self.tau, promoted_tau])
         self._num_promoted += int(eligible.numel())
 
-        keep = torch.ones(self.candidate_edge_index.size(1), dtype=torch.bool, device=self.tau.device)
+        keep = torch.ones(self.candidate_edge_index.size(1), dtype=torch.bool, device=pool_device)
         keep[eligible] = False
         self.candidate_edge_index = self.candidate_edge_index[:, keep]
         self.tau_candidate = self.tau_candidate[keep]
@@ -2121,16 +2150,32 @@ def build_model(name, data, cfg):
             "pheromone_rewire_aggressive" if name == "pherognn_rewire_appnp_aggressive" else "pheromone_rewire",
             {},
         )
-        candidate_pool = data.edge_index_2hop
-        feat_sim = getattr(data, "edge_index_feat_sim", None)
-        if feat_sim is not None and feat_sim.size(1) > 0:
-            candidate_pool = torch.cat([candidate_pool, feat_sim], dim=1)
-        nhop = getattr(data, "edge_index_nhop", None)
-        if nhop is not None and nhop.size(1) > 0:
-            candidate_pool = torch.cat([candidate_pool, nhop], dim=1)
+        candidate_pool_on_cpu = bool(rewire_cfg.get("use_exact_candidates_cpu", False))
+        if candidate_pool_on_cpu:
+            # Exact strict 2-hop pool, computed on CPU and kept there --
+            # for graphs where it is too large for this project's 8GB GPU
+            # (ogbn-arxiv: ~590M pairs, ~9.4GB) but fits in system RAM.
+            # Cached on `data` (a plain extra attribute, not a registered
+            # PyG field) so every model built against the same already-
+            # `.to(device)`-moved `data` object within one seed's run
+            # reuses it instead of recomputing the ~78s scipy product.
+            cache_attr = "_exact_2hop_cpu_cache"
+            if not hasattr(data, cache_attr):
+                from .data import two_hop_edge_index
+                setattr(data, cache_attr, two_hop_edge_index(data.edge_index.detach().cpu(), data.num_nodes))
+            candidate_pool = getattr(data, cache_attr)
+        else:
+            candidate_pool = data.edge_index_2hop
+            feat_sim = getattr(data, "edge_index_feat_sim", None)
+            if feat_sim is not None and feat_sim.size(1) > 0:
+                candidate_pool = torch.cat([candidate_pool, feat_sim], dim=1)
+            nhop = getattr(data, "edge_index_nhop", None)
+            if nhop is not None and nhop.size(1) > 0:
+                candidate_pool = torch.cat([candidate_pool, nhop], dim=1)
         rewire_kwargs = dict(
             edge_index=data.edge_index,
             edge_index_2hop=candidate_pool,
+            candidate_pool_on_cpu=candidate_pool_on_cpu,
             tau0=pheromone_cfg.get("tau0", 1.0),
             tau_min=pheromone_cfg.get("tau_min", 0.05),
             tau_max=pheromone_cfg.get("tau_max", 5.0),
