@@ -12,12 +12,21 @@ import torch_geometric.transforms as T
 from torch_geometric.utils import to_undirected, coalesce
 
 
-def two_hop_edge_index(edge_index: torch.Tensor, num_nodes: int) -> torch.Tensor:
+def two_hop_edge_index(edge_index: torch.Tensor, num_nodes: int,
+                        dtype: torch.dtype = torch.long) -> torch.Tensor:
     """Strict 2-hop edges: pairs reachable in exactly 2 steps, excluding any
     pair that is already a 1-hop edge or a self-loop. Used by PheroH2 to give
     heterophilic graphs ("my neighbor's neighbor is more likely my class"
     -- the H2GCN / monophily observation) an explicit, separate channel
-    rather than folding 2-hop information into a 1-hop-only aggregator."""
+    rather than folding 2-hop information into a 1-hop-only aggregator.
+
+    `dtype` defaults to int64 (every existing caller needs it, to concatenate
+    with other int64 edge_index tensors) but ogbn-arxiv's exact pool
+    (~590M pairs) passes int32 to halve its RAM footprint (~9.4GB -> ~4.7GB)
+    -- material when it is cached _and_ cloned (build_model /
+    _PheroRewireBase) simultaneously in system RAM at once; scipy's own
+    `A2.row`/`A2.col` are already int32 under the hood for a graph this
+    size, so this also skips a wasteful int64 upcast rather than adding one."""
     src, dst = edge_index.cpu().numpy()
     A = sp.coo_matrix((np.ones(len(src)), (src, dst)), shape=(num_nodes, num_nodes)).tocsr()
     A.data[:] = 1
@@ -27,7 +36,8 @@ def two_hop_edge_index(edge_index: torch.Tensor, num_nodes: int) -> torch.Tensor
     A2.setdiag(0)
     A2.eliminate_zeros()
     A2 = A2.tocoo()
-    return torch.tensor(np.stack([A2.row, A2.col]), dtype=torch.long)
+    torch_dtype = {torch.long: np.int64, torch.int32: np.int32}.get(dtype, np.int64)
+    return torch.tensor(np.stack([A2.row, A2.col]).astype(torch_dtype), dtype=dtype)
 
 
 def two_hop_edge_index_sampled(edge_index: torch.Tensor, num_nodes: int,

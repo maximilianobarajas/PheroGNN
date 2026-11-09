@@ -1601,7 +1601,13 @@ class _PheroRewireBase(nn.Module):
                 top = self.tau_candidate[eligible].topk(cap).indices
                 eligible = eligible[top]
 
-        promoted_edges = self.candidate_edge_index[:, eligible].to(self.active_edge_index.device)
+        # candidate_edge_index may be int32 (the exact-CPU-pool path) to
+        # halve its RAM footprint; active_edge_index is always int64 (from
+        # the dataset's own edge_index), so torch.cat below needs matching
+        # dtypes -- cheap to cast here since only the small promoted slice
+        # (not the whole pool) is ever touched.
+        promoted_edges = self.candidate_edge_index[:, eligible].to(
+            device=self.active_edge_index.device, dtype=self.active_edge_index.dtype)
         promoted_tau = torch.full(
             (eligible.numel(),), self.tau0, device=self.tau.device, dtype=self.tau.dtype)
         self.active_edge_index = torch.cat([self.active_edge_index, promoted_edges], dim=1)
@@ -2162,7 +2168,8 @@ def build_model(name, data, cfg):
             cache_attr = "_exact_2hop_cpu_cache"
             if not hasattr(data, cache_attr):
                 from .data import two_hop_edge_index
-                setattr(data, cache_attr, two_hop_edge_index(data.edge_index.detach().cpu(), data.num_nodes))
+                setattr(data, cache_attr, two_hop_edge_index(
+                    data.edge_index.detach().cpu(), data.num_nodes, dtype=torch.int32))
             candidate_pool = getattr(data, cache_attr)
         else:
             candidate_pool = data.edge_index_2hop
