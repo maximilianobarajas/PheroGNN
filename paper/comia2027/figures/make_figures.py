@@ -148,3 +148,43 @@ fig.tight_layout()
 fig.savefig(f"{ROOT}/paper/comia2027/figures/fig3_sixdataset_effects.pdf")
 plt.close(fig)
 print("Figure 3 done.")
+
+# ---------------------------------------------------------------------------
+# Figure 4: training dynamics on the median-effect seed (seed 0)
+# ---------------------------------------------------------------------------
+hist_plain = pd.read_csv(
+    f"{ROOT}/results_ogbn_arxiv_rewire_pure_pilot2/histories/ogbn_arxiv__appnp_plain__seed0.csv")
+hist_pure = pd.read_csv(
+    f"{ROOT}/results_ogbn_arxiv_rewire_pure_pilot2/histories/ogbn_arxiv__pherognn_rewire_appnp_pure__seed0.csv")
+
+fig, axes = plt.subplots(1, 2, figsize=(5.6, 2.5))
+
+ax = axes[0]
+original_edges = hist_pure["num_active_edges"].iloc[0]
+ax.plot(hist_pure["epoch"], hist_pure["num_active_edges"] / 1e6,
+        color="black", linewidth=1.1, label="Active edges (pure rewiring)")
+ax.axhline(original_edges / 1e6, color="0.5", linewidth=0.9, linestyle="--",
+           label="Static graph (plain APPNP)")
+ax.set_xlabel("Training epoch")
+ax.set_ylabel("Active edges (millions)")
+ax.set_title("Structural growth", fontsize=9)
+for spine in ["top", "right"]:
+    ax.spines[spine].set_visible(False)
+ax.legend(fontsize=6.5, loc="lower right")
+
+ax = axes[1]
+ax.plot(hist_plain["epoch"], hist_plain["test_macro_f1"], color="0.5",
+        linewidth=1.0, linestyle="--", label="Plain APPNP")
+ax.plot(hist_pure["epoch"], hist_pure["test_macro_f1"], color="black",
+        linewidth=1.1, label="Pure rewiring")
+ax.set_xlabel("Training epoch")
+ax.set_ylabel("Test Macro-F1")
+ax.set_title("Learning curve", fontsize=9)
+for spine in ["top", "right"]:
+    ax.spines[spine].set_visible(False)
+ax.legend(fontsize=6.5, loc="lower right")
+
+fig.tight_layout()
+fig.savefig(f"{ROOT}/paper/comia2027/figures/fig4_training_dynamics.pdf")
+plt.close(fig)
+print("Figure 4 done.")

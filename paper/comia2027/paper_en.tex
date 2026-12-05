@@ -227,6 +227,18 @@ Both configurations still use the same propagation backbone: PyG's
 initial prediction for $K$ hops with teleport probability $\alpha$ over
 whichever edge set and weights are currently active.
 
+\begin{figure}
+\centering
+\includegraphics[width=\textwidth]{figures/fig4_training_dynamics.pdf}
+\caption{Training dynamics on ogbn-arxiv for a representative seed
+(median effect size among the 30 reported in
+Table~\ref{tab:arxiv-headline}). Left: the active edge set grows in
+discrete promotion steps rather than being fixed once before training,
+unlike GDC or SDRF. Right: the rewired variant's test Macro-F1 tracks
+above plain APPNP from early training onward, not only at
+convergence.}\label{fig:training-dynamics}
+\end{figure}
+
 \subsection{Random-promotion control}
 
 To test whether pheromone-guided selection is doing anything beyond

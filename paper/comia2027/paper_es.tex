@@ -258,6 +258,19 @@ que difunde la predicci\'on inicial de un MLP superficial durante $K$
 saltos con probabilidad de teletransporte $\alpha$ sobre el conjunto de
 aristas y pesos que est\'en activos en ese momento.
 
+\begin{figure}
+\centering
+\includegraphics[width=\textwidth]{figures/fig4_training_dynamics.pdf}
+\caption{Din\'amica de entrenamiento en ogbn-arxiv para una semilla
+representativa (tama\~no de efecto mediano entre las 30 reportadas en
+la Tabla~\ref{tab:arxiv-headline}). Izquierda: el conjunto de aristas
+activas crece en pasos discretos de promoci\'on en lugar de fijarse una
+sola vez antes de entrenar, a diferencia de GDC o SDRF. Derecha: el
+macro-F1 de prueba de la variante reconectada se mantiene por encima de
+APPNP sin modificar desde etapas tempranas del entrenamiento, no solo en
+la convergencia.}\label{fig:training-dynamics}
+\end{figure}
+
 \subsection{Control de promoci\'on aleatoria}
 
 Para probar si la selecci\'on guiada por feromona hace algo m\'as
