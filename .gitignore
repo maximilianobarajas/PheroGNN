@@ -11,3 +11,10 @@ data/elliptic/*.csv
 results/
 results_*/
 *.pt
+paper/comia2027/*.aux
+paper/comia2027/*.log
+paper/comia2027/*.bbl
+paper/comia2027/*.blg
+paper/comia2027/*.out
+paper/comia2027/template/
+paper/comia2027/LaTeX2e+Proceedings+Templates+download.zip
