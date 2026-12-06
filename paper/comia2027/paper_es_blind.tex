@@ -1,0 +1,586 @@
+\documentclass[runningheads]{llncs}
+%
+\usepackage[T1]{fontenc}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{enumitem}
+\setlist{noitemsep,topsep=2pt}
+%
+\begin{document}
+%
+\title{Reconexi\'on Din\'amica de Grafos Guiada por Feromonas para Mejorar la Clasificaci\'on de Nodos ante Cambio de Distribuci\'on}
+%
+\titlerunning{Reconexi\'on Din\'amica de Grafos Guiada por Feromonas}
+%
+\author{Autor(es) An\'onimo(s)}
+%
+\authorrunning{Autor(es) An\'onimo(s)}
+%
+\institute{Instituci\'on(es) An\'onima(s)}
+%
+\maketitle
+%
+\begin{abstract}
+Las Redes Neuronales de Grafos (GNN) suelen operar sobre un grafo de
+entrada fijo, tratando el conjunto de aristas dado como verdad absoluta
+incluso cuando este es ruidoso o incompleto. En este trabajo retomamos
+la reconexi\'on din\'amica de grafos desde la perspectiva de la
+Optimizaci\'on por Colonia de Hormigas (ACO, por sus siglas en
+ingl\'es): se mantiene un rastro de feromona de exploraci\'on sobre un
+conjunto de aristas candidatas a 2 saltos, reforzado seg\'un qu\'e tan
+bien coincide la predicci\'on actual de un nodo con la de sus vecinos,
+y las candidatas con mayor feromona se promueven peri\'odicamente al
+grafo activo, donde un operador de propagaci\'on estilo APPNP difunde
+las predicciones. De manera crucial, aislamos el crecimiento
+estructural de la reponderaci\'on de aristas: una variante ``pura''
+permite que el rastro de feromona decida \emph{qu\'e} aristas agregar,
+dejando el peso de propagaci\'on de cada arista activa uniforme. En
+ogbn-arxiv (169,343 nodos, el \'unico benchmark de este estudio con una
+divisi\'on entrenamiento/prueba con cambio temporal real), la
+reconexi\'on pura guiada por feromona supera significativamente a APPNP
+sin modificar en macro-F1 en 30 de 30 semillas aleatorias (prueba
+pareada de rangos con signo de Wilcoxon, $p<10^{-8}$) y en exactitud en
+24 de 30 semillas ($p=0.00021$). Una ablaci\'on dedicada descarta la
+explicaci\'on trivial de que cualquier estructura agregada producir\'ia
+el mismo efecto: promover el mismo n\'umero de aristas candidatas
+elegidas \emph{al azar} tambi\'en supera a la l\'inea base, pero la
+selecci\'on guiada por feromona supera significativamente a ese control
+de promoci\'on aleatoria con un margen adicional y no redundante (15 de
+15 semillas, $p_{\text{holm}}=0.00018$), el doble del margen de la
+promoci\'on aleatoria. Adem\'as, validamos el
+mecanismo general en una familia de seis grafos m\'as peque\~nos de
+citas, co-compra y coautor\'ia, donde supera significativamente a APPNP
+sin modificar en cuatro de seis datasets, sin da\~no significativo en
+ninguno de los dem\'as. Estos resultados muestran que un mecanismo de
+feromona inspirado en ACO que hace crecer la estructura es una forma
+pr\'actica y estad\'isticamente robusta de recuperar informaci\'on
+perdida por un grafo de entrada incompleto o ruidoso.
+
+\keywords{Redes Neuronales de Grafos \and Optimizaci\'on por Colonia de Hormigas \and Reconexi\'on Din\'amica de Grafos \and Clasificaci\'on de Nodos \and Cambio de Distribuci\'on \and ogbn-arxiv.}
+\end{abstract}
+%
+%
+\section{Introducci\'on}
+
+La mayor\'ia de las arquitecturas de Redes Neuronales de Grafos
+(GNN)~\cite{kipf2017gcn,velickovic2018gat,hamilton2017graphsage,klicpera2019appnp}
+tratan el grafo de entrada como una descripci\'on fija y correcta de
+las relaciones entre nodos. En la pr\'actica, el grafo que recibe el
+modelo es frecuentemente un proxy imperfecto de las relaciones que
+realmente importan para la tarea: los grafos de citas omiten conexiones
+indirectas pero relevantes, y en todos los casos el grafo fue
+construido con un prop\'osito distinto al de optimizar un clasificador
+espec\'ifico. Los m\'etodos de \emph{reconexi\'on de grafos} (graph
+rewiring) responden a esto modificando el conjunto de aristas que ve el
+modelo, t\'ipicamente como un paso de preprocesamiento calculado una
+sola vez antes del entrenamiento~\cite{gasteiger2019gdc,topping2022sdrf}.
+
+Este trabajo estudia un mecanismo de reconexi\'on de grafos inspirado
+directamente en la Optimizaci\'on por Colonia de Hormigas
+(ACO)~\cite{dorigo2004aco}. En ACO cl\'asico, una poblaci\'on de
+agentes simples (``hormigas'') deposita un rastro de feromona sobre las
+aristas de un grafo de soluciones; los rastros sobre aristas que
+condujeron a buenas soluciones se refuerzan, los rastros en otras
+partes se evaporan, y las hormigas futuras se sesgan
+probabil\'isticamente hacia las aristas reforzadas. Adaptamos esta idea
+al aprendizaje de representaciones sobre grafos: se mantiene un rastro
+de feromona persistente no solo sobre las aristas existentes del grafo,
+sino sobre un conjunto de aristas \emph{candidatas} que a\'un no
+existen en el grafo activo. Las candidatas cuyos extremos coinciden
+cada vez m\'as en sus predicciones acumulan feromona; una vez que la
+feromona de una candidata supera un umbral, esta se promueve al
+conjunto de aristas activas y comienza a participar en el paso de
+mensajes real, tal como un rastro f\'isico de hormigas converge y
+refuerza un atajo entre dos puntos.
+
+Un mecanismo de reconexi\'on din\'amica como este puede usarse de dos
+formas distintas, que separamos deliberadamente en este trabajo: puede
+\emph{reponderar} aristas que ya existen en el grafo (ajustando
+continuamente cu\'anto contribuye cada arista a la propagaci\'on), o
+puede \emph{hacer crecer} el grafo promoviendo nuevas aristas mientras
+deja el peso de propagaci\'on de cada arista uniforme. Llamamos a este
+segundo modo, de crecimiento \'unicamente, la variante \emph{pura}.
+Nuestra pregunta emp\'irica central es si esta forma pura y puramente
+estructural de reconexi\'on guiada por feromona mejora de manera
+medible la clasificaci\'on de nodos, y en particular si ayuda bajo el
+tipo de cambio de distribuci\'on que un grafo de entrada fijo est\'a
+menos preparado para manejar: una divisi\'on entrenamiento/prueba
+tomada de \'epocas distintas de una red que evoluciona.
+
+Nuestras principales contribuciones son:
+\begin{itemize}
+\item Introducimos un mecanismo de reconexi\'on din\'amica guiada por
+      feromona construido sobre APPNP~\cite{klicpera2019appnp}, con un
+      interruptor expl\'icito entre reponderar aristas existentes y
+      \'unicamente hacer crecer el grafo.
+\item En ogbn-arxiv~\cite{hu2020ogb} -- 169,343 nodos con una
+      divisi\'on entrenamiento/prueba con cambio temporal real --
+      mostramos que la variante pura, de crecimiento \'unicamente,
+      produce el resultado estad\'isticamente m\'as robusto de este
+      estudio: una mejora en macro-F1 sobre APPNP sin modificar que se
+      sostiene en 30 de 30 semillas aleatorias independientes.
+\item Dise\~namos y ejecutamos un control de promoci\'on aleatoria que
+      a\'isla \emph{cu\'anto} de esta ganancia es atribuible
+      espec\'ificamente a la selecci\'on de aristas guiada por
+      feromona, en contraste con simplemente agregar m\'as estructura.
+      La selecci\'on guiada por feromona supera significativamente a un
+      control aleatorio de tama\~no equivalente, mostrando que el
+      mecanismo ACO realiza un trabajo real y no redundante.
+\item Validamos el mismo mecanismo en seis benchmarks adicionales m\'as
+      peque\~nos, que abarcan grafos de citas, co-compra y
+      coautor\'ia, confirmando que generaliza sin da\~no significativo
+      en ninguno de ellos.
+\end{itemize}
+
+\section{Trabajo Relacionado}
+
+\textbf{GNN de paso de mensajes.} Las Redes Convolucionales de
+Grafos~\cite{kipf2017gcn}, las Redes de Atenci\'on de
+Grafos~\cite{velickovic2018gat} y GraphSAGE~\cite{hamilton2017graphsage}
+agregan informaci\'on por las aristas de un grafo fijo, con distintas
+formas de ponderar a los vecinos. APPNP~\cite{klicpera2019appnp} desacopla
+la transformaci\'on de caracter\'isticas de la propagaci\'on: un
+clasificador superficial produce una predicci\'on inicial, que luego se
+difunde por el grafo durante $K$ saltos con un teletransporte de vuelta
+a la predicci\'on inicial en cada salto, aproximando PageRank
+personalizado. Construimos nuestro mecanismo de reconexi\'on sobre
+APPNP porque su operador de propagaci\'on es un paso de difusi\'on
+reutilizable e independiente del backbone, lo que hace natural
+difundir sobre un conjunto de aristas que cambia de forma durante el
+entrenamiento.
+
+\textbf{Reconexi\'on de grafos.} Graph Diffusion
+Convolution~\cite{gasteiger2019gdc} reemplaza la adyacencia de entrada
+por una matriz m\'as densa basada en difusi\'on, calculada una sola vez
+antes del entrenamiento. Los m\'etodos de reconexi\'on basados en
+curvatura como SDRF~\cite{topping2022sdrf} agregan o eliminan aristas
+para aliviar cuellos de botella de informaci\'on (over-squashing),
+guiados por una noci\'on geom\'etrico-diferencial de curvatura de
+arista en lugar de retroalimentaci\'on de la tarea. Nuestro mecanismo
+difiere de ambos en que es \emph{din\'amico} y est\'a \emph{guiado por
+la tarea}: las aristas candidatas se eval\'uan durante todo el
+entrenamiento seg\'un qu\'e tan bien propagar\'ian la se\~nal de
+confiabilidad del propio modelo, derivada de las etiquetas de
+entrenamiento y en evoluci\'on constante, en lugar de una propiedad
+est\'atica y sin etiquetas del grafo de entrada calculada una sola vez.
+
+\textbf{ACO y aprendizaje inspirado en enjambres.} La Optimizaci\'on
+por Colonia de Hormigas~\cite{dorigo2004aco} resuelve problemas
+combinatorios con agentes simples que depositan y siguen rastros de
+feromona, convergiendo en buenas soluciones mediante refuerzo y
+evaporaci\'on. Aplicamos esta misma din\'amica de
+evaporar/reforzar/promover al problema de elegir qu\'e aristas debe ver
+una GNN, en lugar de a un objetivo cl\'asico de ACO como ruteo o
+programaci\'on de tareas.
+
+\textbf{Benchmarks.} El Open Graph Benchmark~\cite{hu2020ogb}
+proporciona grafos a gran escala con divisiones estandarizadas y
+realistas; ogbn-arxiv, en particular, divide entrenamiento/validaci\'on
+/prueba por a\~no de publicaci\'on, de modo que el conjunto de prueba
+proviene de una distribuci\'on genuinamente posterior a la del
+conjunto de entrenamiento, a diferencia de las divisiones aleatorias
+usadas por la mayor\'ia de los benchmarks m\'as peque\~nos de redes de
+citas. Este es el \'unico benchmark de nuestro estudio con esa
+propiedad, y es donde se obtiene nuestro resultado principal.
+
+\section{M\'etodo}
+
+\subsection{Rastro de feromona de exploraci\'on sobre un conjunto de candidatas}
+
+Sea $G=(V,E)$ el grafo de entrada. Adem\'as del conjunto de aristas
+activas $E_{\text{activo}} \subseteq E$ (inicializado como $E$) que
+participa en el paso de mensajes, mantenemos un conjunto de aristas
+candidatas $E_{\text{cand}}$: las aristas a 2 saltos estrictos de $G$,
+es decir, pares de nodos alcanzables en exactamente dos saltos pero no
+conectados directamente. Cada arista activa $(i,j)$ lleva un valor de
+feromona $\tau_{ij} \in [\tau_{\min}, \tau_{\max}]$; cada arista
+candidata lleva un valor de feromona de exploraci\'on separado
+$\tau^{c}_{ij}$ en el mismo rango, inicializado bajo. Ambos rastros son
+independientes para que la cantidad de estructura \emph{existente} en
+la que el modelo conf\'ia no interfiera con la se\~nal usada para
+decidir qu\'e estructura \emph{nueva} agregar.
+
+\subsection{Recompensa y regla de actualizaci\'on}
+
+En cada paso de actualizaci\'on de feromona, cada nodo $v$ recibe una
+recompensa escalar $r_v \in \{-1,+1\}$ seg\'un si la etiqueta predicha
+actual de $v$ coincide con su propia etiqueta de entrenamiento (para
+nodos etiquetados) o, para nodos sin etiqueta, se infiere \'unicamente
+a partir de la concordancia propagada. Esta recompensa se propaga un
+n\'umero peque\~no de saltos a trav\'es del grafo \emph{activo} con
+decaimiento exponencial, produciendo un campo de confiabilidad por nodo
+$f_v$. Para cada arista candidata $(i,j) \in E_{\text{cand}}$, se
+calcula una puntuaci\'on candidata
+\[
+  s_{ij} = f_i \cdot f_j \cdot \mathrm{acuerdo}(i,j), \qquad
+  \mathrm{acuerdo}(i,j) = \begin{cases} +1 & \hat{y}_i = \hat{y}_j \\ -1 & \hat{y}_i \neq \hat{y}_j \end{cases}
+\]
+donde $\hat{y}_i$ es la etiqueta predicha actual del nodo $i$. El
+rastro de exploraci\'on se actualiza con la regla est\'andar de ACO de
+evaporar y luego reforzar,
+\[
+  \tau^{c}_{ij} \leftarrow (1-\rho)\,\tau^{c}_{ij} + \rho\,\tau^{c}_0
+  \quad\text{(evaporaci\'on)}, \qquad
+  \tau^{c}_{ij} \leftarrow \tau^{c}_{ij} + \eta\, s_{ij}
+  \quad\text{(refuerzo)},
+\]
+recortado al rango $[\tau_{\min}, \tau_{\max}]$, con $\rho$ la tasa de
+evaporaci\'on y $\eta$ la tasa de refuerzo. Cada \texttt{promote\_every}
+\'epocas (tras un periodo inicial de calentamiento), las candidatas
+cuya feromona de exploraci\'on supera un umbral se ordenan y se
+promueve la fracci\'on superior (limitada a \texttt{promote\_cap\_fraction}
+del conteo actual de aristas activas): se mueven de $E_{\text{cand}}$ a
+$E_{\text{activo}}$ con un valor de feromona activa fresco $\tau_0$, y
+se eliminan del conjunto de candidatas.
+
+\subsection{Reponderaci\'on vs. crecimiento estructural puro}
+
+Una vez que una arista est\'a activa, su contribuci\'on a la
+propagaci\'on puede modularse por su valor de feromona
+(\emph{reponderaci\'on}: el operador de propagaci\'on usa $\tau_{ij}$
+como peso de arista) o dejarse uniforme (\emph{pura}: toda arista
+activa, antigua o reci\'en promovida, propaga con peso $1$). Esto es un
+\'unico interruptor booleano (\texttt{reweight\_active\_edges}) sobre
+un mecanismo por lo dem\'as id\'entico, que nos permite atribuir
+cualquier efecto observado espec\'ificamente a \emph{qu\'e aristas
+existen} en lugar de a \emph{cu\'an fuertemente se pondera cada arista}
+-- dos formas conceptualmente distintas en que el mismo rastro de
+feromona podr\'ia ayudar. Ambas configuraciones usan el mismo backbone
+de propagaci\'on: el operador \texttt{APPNP} de PyG~\cite{fey2019pyg},
+que difunde la predicci\'on inicial de un MLP superficial durante $K$
+saltos con probabilidad de teletransporte $\alpha$ sobre el conjunto de
+aristas y pesos que est\'en activos en ese momento.
+
+\begin{figure}
+\centering
+\includegraphics[width=\textwidth]{figures/fig4_training_dynamics.pdf}
+\caption{Izquierda y centro: din\'amica de entrenamiento en ogbn-arxiv
+para una semilla representativa (tama\~no de efecto mediano entre las
+30 reportadas en la Tabla~\ref{tab:arxiv-headline}). El conjunto de
+aristas activas crece en pasos discretos de promoci\'on en lugar de
+fijarse una sola vez antes de entrenar, a diferencia de GDC o SDRF, y
+el macro-F1 de prueba de la variante reconectada se mantiene por
+encima de APPNP sin modificar desde etapas tempranas del entrenamiento,
+no solo en la convergencia. Derecha: valor $p$ de Wilcoxon pareado
+contra el n\'umero acumulado de semillas para ambas m\'etricas,
+confirmando la disciplina de piloto-y-escalamiento de la
+Secci\'on~4.3 -- el efecto se fortalece, en lugar de regresar hacia el
+ruido, conforme se acumulan semillas.}\label{fig:training-dynamics}
+\end{figure}
+
+\subsection{Control de promoci\'on aleatoria}
+
+Para probar si la selecci\'on guiada por feromona hace algo m\'as
+all\'a de simplemente agregar m\'as estructura, introducimos una
+variante de control que mantiene id\'entica cada parte del mecanismo --
+el mismo conjunto de candidatas, el mismo calendario de promoci\'on, el
+mismo l\'imite de promoci\'on, la misma propagaci\'on \emph{pura}
+(solo estructural) -- salvo que cada ciclo de promoci\'on toma una
+muestra uniformemente aleatoria de \texttt{promote\_cap\_fraction} del
+conjunto de candidatas restante en lugar de ordenar por feromona de
+exploraci\'on; en este modo ni siquiera se calcula el rastro de
+exploraci\'on. Comparar la reconexi\'on pura guiada por feromona, la
+reconexi\'on pura aleatoria y la l\'inea base sin modificar, cara a
+cara, con la misma cantidad de promoci\'on en las primeras dos, a\'isla
+la contribuci\'on causal de la \emph{selecci\'on} guiada por feromona
+de la contribuci\'on de la \emph{cantidad} estructural por s\'i sola.
+
+\section{Dise\~no Experimental}
+
+\subsection{Datasets}
+
+Nuestro benchmark principal es \textbf{ogbn-arxiv}~\cite{hu2020ogb}:
+169,343 nodos, 1,166,243 aristas dirigidas de citas (simetrizadas para
+todos los backbones no dirigidos usados aqu\'i), caracter\'isticas de
+incrustaci\'on de palabras de 128 dimensiones, 40 clases de \'area
+tem\'atica, y la divisi\'on est\'andar de OGB por a\~no de
+publicaci\'on -- entrenando con art\'iculos m\'as antiguos y probando
+con los m\'as recientes. Este es el \'unico benchmark de nuestro
+estudio con un cambio de distribuci\'on entrenamiento/prueba genuino y
+no aleatorio, y la escala (dos \'ordenes de magnitud mayor que los
+dem\'as grafos que probamos) nos permite preguntar si un mecanismo
+validado en grafos peque\~nos se sostiene a una escala realista.
+Adicionalmente, validamos el mecanismo general en otros seis
+benchmarks est\'andar: las redes de citas Cora, CiteSeer y PubMed
+(divisiones p\'ublicas de Planetoid); el grafo fuertemente
+heterof\'ilico de WebKB Texas (183 nodos, divisiones est\'andar); y los
+grafos m\'as grandes de co-compra y coautor\'ia Amazon Photo (7,650
+nodos) y Coauthor CS (18,333 nodos, divisiones estratificadas).
+
+\subsection{L\'ineas base y m\'etricas}
+
+Comparamos contra APPNP sin modificar (\texttt{appnp\_plain}): el mismo
+backbone, hiperpar\'ametros y receta de entrenamiento id\'enticos, sin
+mecanismo de feromona y con un grafo de entrada fijo. Todos los modelos
+se entrenan por lote completo (full-batch) con detenci\'on temprana
+seg\'un el macro-F1 de validaci\'on (\texttt{patience}=60 \'epocas,
+m\'aximo 400 \'epocas). Reportamos exactitud y macro-F1 sobre el
+conjunto de prueba; macro-F1 es nuestra m\'etrica principal de
+selecci\'on y reporte, ya que no premia el sesgo hacia la clase
+mayoritaria en datasets con distribuciones de clase desiguales como las
+40 \'areas tem\'aticas de ogbn-arxiv.
+
+\subsection{Protocolo estad\'istico}
+
+Cada comparaci\'on en este trabajo es una comparaci\'on \emph{pareada}:
+los dos modelos comparados se entrenan desde el mismo conjunto
+id\'entico de semillas aleatorias, por lo que la prueba natural es una
+prueba pareada de rangos con signo de Wilcoxon~\cite{wilcoxon1945} en
+lugar de una prueba no pareada, que descartar\'ia la informaci\'on de
+emparejamiento a nivel de semilla. Cuando se reporta una familia de
+comparaciones en conjunto (por ejemplo, a trav\'es de seis datasets, o
+a trav\'es de las tres comparaciones por pares en nuestro control de
+promoci\'on aleatoria), aplicamos la correcci\'on escalonada de
+Holm~\cite{holm1979} para comparaciones m\'ultiples y reportamos el
+$p_{\text{holm}}$ corregido. Siguiendo una disciplina de piloto-y-luego
+-escalado usada a lo largo de este proyecto, cada resultado reportado
+como significativo se observ\'o primero con un n\'umero menor de
+semillas y luego se repiti\'o con un n\'umero mayor para confirmar que
+el efecto se fortalece o se mantiene, en lugar de regresar hacia el
+ruido; el n\'umero de semillas se reporta junto a cada resultado a
+continuaci\'on.
+
+\section{Resultados}
+
+\subsection{Resultado principal: reconexi\'on estructural pura en ogbn-arxiv}
+
+La Tabla~\ref{tab:arxiv-headline} reporta la comparaci\'on entre APPNP
+sin modificar y la variante pura (solo crecimiento estructural) de
+reconexi\'on guiada por feromona en ogbn-arxiv, con 30 semillas
+aleatorias.
+
+\begin{table}
+\caption{Reconexi\'on pura guiada por feromona vs. APPNP sin modificar
+en ogbn-arxiv, 30 semillas. ``Victorias'' cuenta las semillas en que la
+variante reconectada obtiene mayor puntuaci\'on.}\label{tab:arxiv-headline}
+\centering
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+M\'etrica & APPNP base & reconexi\'on pura & diff. media & victorias & $p$ \\
+\midrule
+Macro-F1  & 0.3456 & 0.3641 & $+0.0185$ & 30/30 & $<10^{-8}$ \\
+Exactitud & 0.6581 & 0.6632 & $+0.0051$ & 24/30 & $0.00021$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}
+\centering
+\includegraphics[width=\textwidth]{figures/fig1_arxiv_paired_seeds.pdf}
+\caption{Macro-F1 y exactitud por semilla en ogbn-arxiv, APPNP sin
+modificar (c\'irculos) vs. reconexi\'on pura guiada por feromona
+(tri\'angulos), 30 semillas ordenadas por puntuaci\'on base. La
+variante reconectada queda por encima de la l\'inea base en todas las
+semillas para macro-F1.}\label{fig:arxiv-paired}
+\end{figure}
+
+Cada una de las 30 semillas independientes mejora el macro-F1 -- un
+barrido perfecto, con el valor $p$ pareado de Wilcoxon en su piso
+te\'orico para una prueba de este tama\~no. El efecto no se debilita
+con una muestra mayor: la significancia de la exactitud se estrech\'o
+al escalar de una lectura inicial de 15 semillas ($p=0.023$) a la
+corrida completa de 30 semillas ($p=0.00021$), lo opuesto a lo que
+har\'ia un efecto producido por ruido. El mecanismo de reconexi\'on
+promueve en promedio 739,774 aristas nuevas al grafo activo -- un
+incremento del 32\% sobre los 2.3 millones de aristas dirigidas y
+simetrizadas originales -- confirmando que se trata de un crecimiento
+estructural sustancial, no de una operaci\'on casi nula. Hasta donde
+sabemos, este es el resultado estad\'isticamente m\'as robusto obtenido
+en este programa de investigaci\'on hasta la fecha, en el grafo m\'as
+grande probado y el \'unico con un cambio de distribuci\'on temporal
+genuino.
+
+\subsection{Aislando la contribuci\'on de la selecci\'on: un control de promoci\'on aleatoria}
+
+Una explicaci\'on esc\'eptica de la Tabla~\ref{tab:arxiv-headline} es
+que cualquier estructura adicional a 2 saltos ayudar\'ia bajo este
+cambio de distribuci\'on, sin importar c\'omo se elija -- lo que
+har\'ia que el marco de ACO fuera meramente cosm\'etico. Probamos esto
+directamente con el control de promoci\'on aleatoria descrito en la
+Secci\'on~4.4, ejecutado cara a cara tanto contra la reconexi\'on pura
+guiada por feromona como contra APPNP sin modificar, con 15 semillas
+(Tabla~\ref{tab:arxiv-control}). Las dos variantes de reconexi\'on
+promueven cantidades de estructura estad\'isticamente indistinguibles
+(guiada por feromona: 731,866 aristas en promedio; aleatoria: 735,938)
+-- el calendario de promoci\'on, no la regla de selecci\'on, determina
+\emph{cu\'anto} se agrega, lo que a\'isla la comparaci\'on a \emph{qu\'e}
+aristas se agregan.
+
+\begin{table}
+\caption{Control de promoci\'on aleatoria en ogbn-arxiv, 15 semillas,
+corregido por Holm a trav\'es de la familia de comparaciones
+mostrada.}\label{tab:arxiv-control}
+\centering
+\begin{tabular}{@{}llccc@{}}
+\toprule
+M\'etrica & Comparaci\'on & diff. media & victorias & $p_{\text{holm}}$ \\
+\midrule
+Macro-F1 & guiada por feromona vs. base   & $+0.0186$ & 15/15 & $0.00018$ \\
+Macro-F1 & aleatoria vs. base             & $+0.0061$ & 15/15 & $0.00018$ \\
+Macro-F1 & guiada por feromona vs. aleatoria & $+0.0125$ & 15/15 & $0.00018$ \\
+Exactitud & guiada por feromona vs. base  & $+0.0043$ & 12/15 & $0.077$ \\
+Exactitud & aleatoria vs. base            & $+0.0009$ &  9/15 & $0.561$ \\
+Exactitud & guiada por feromona vs. aleatoria & $+0.0034$ & 12/15 & $0.077$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}
+\centering
+\includegraphics[width=\textwidth]{figures/fig2_random_control.pdf}
+\caption{Control de promoci\'on aleatoria en ogbn-arxiv, 15 semillas:
+APPNP sin modificar, promoci\'on aleatoria de aristas, y promoci\'on
+guiada por feromona de la misma cantidad de estructura. Las barras de
+error muestran una desviaci\'on est\'andar a trav\'es de las
+semillas.}\label{fig:random-control}
+\end{figure}
+
+Dos hallazgos juntos dan el panorama completo. Primero, promover
+aristas a 2 saltos \emph{al azar} \emph{tambi\'en} supera
+significativamente a APPNP sin modificar en macro-F1 (15/15 semillas,
+$p_{\text{holm}}=0.00018$): parte del beneficio realmente es ``m\'as
+estructura ayuda bajo este cambio de distribuci\'on'', independientemente
+de cualquier mecanismo de selecci\'on. Segundo, y la raz\'on por la que
+el marco de ACO sobrevive a este control, la selecci\'on guiada por
+feromona supera significativamente a la selecci\'on aleatoria de la
+\emph{misma cantidad exacta} de aristas (macro-F1 $+0.0125$, 15/15
+semillas, $p_{\text{holm}}=0.00018$) -- m\'as del doble del margen que
+la promoci\'on aleatoria obtiene por s\'i sola sobre la l\'inea base.
+La selecci\'on guiada por feromona es responsable de aproximadamente
+dos tercios de la ganancia total sobre APPNP sin modificar, con el
+crecimiento estructural aleatorio por s\'i solo responsable del tercio
+restante. La exactitud muestra el mismo orden (guiada por feromona $>$
+aleatoria $>$ base) en todos los casos, justo por debajo de la
+significancia a este n\'umero de semillas ($p_{\text{holm}}=0.077$).
+
+\subsection{Evidencia de soporte en seis benchmarks m\'as peque\~nos}
+
+Para verificar que el mecanismo de reconexi\'on guiada por feromona no
+es un artefacto espec\'ifico de ogbn-arxiv, validamos la variante (con
+reponderaci\'on habilitada) en los seis benchmarks m\'as peque\~nos
+descritos en la Secci\'on~4.1, con 45--90 semillas por dataset seg\'un
+cu\'antas semillas fueron necesarias para resolver un efecto
+l\'imite, corregido por Holm dentro de la familia completa de seis
+datasets (Tabla~\ref{tab:sixdataset}).
+
+\begin{table}
+\caption{Reconexi\'on guiada por feromona vs. APPNP sin modificar en
+seis benchmarks, corregido por Holm dentro de la familia.}\label{tab:sixdataset}
+\centering
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Dataset & Semillas & Diff. media (Macro-F1) & $p_{\text{holm}}$ & Significativo \\
+\midrule
+Amazon Photo & 45 & $+0.0054$ & $0.00001$ & s\'i \\
+CiteSeer     & 45 & $+0.0068$ & $0.00001$ & s\'i \\
+Coauthor CS  & 45 & $+0.0053$ & $0.00000$ & s\'i \\
+PubMed       & 90 & $+0.0017$ & $0.00098$ & s\'i \\
+Cora         & 45 & $-0.0002$ & $0.920$   & no (neutral) \\
+Texas        & 90 & n/d       & n/d       & no (neutral) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig3_sixdataset_effects.pdf}
+\caption{Tama\~no del efecto (diferencia media de macro-F1) de la
+reconexi\'on guiada por feromona sobre APPNP sin modificar en seis
+benchmarks, corregido por Holm dentro de la familia. Los c\'irculos
+rellenos son significativos con $p_{\text{holm}}<0.05$; los cuadrados
+vac\'ios no lo son.}\label{fig:sixdataset}
+\end{figure}
+
+El mecanismo mejora significativamente en cuatro de seis benchmarks
+(Amazon Photo, CiteSeer, Coauthor CS, PubMed) sin da\~no significativo
+en ninguno de los dos restantes, los cuales son ambos estad\'isticamente
+neutrales en lugar de negativos. Esto establece que el mecanismo de
+reconexi\'on guiada por feromona es una contribuci\'on genuina,
+reproducible y nunca da\~nina a la propagaci\'on estilo APPNP en
+general, siendo el resultado de ogbn-arxiv en la
+Tabla~\ref{tab:arxiv-headline} su expresi\'on m\'as fuerte a escala y
+bajo un cambio de distribuci\'on real.
+
+\section{Discusi\'on}
+
+Vale la pena conectar expl\'icitamente dos resultados de este trabajo.
+En los seis benchmarks m\'as peque\~nos, densos y con divisi\'on
+aleatoria (Secci\'on~5.3), lo que se valida es la variante con
+reponderaci\'on habilitada; una prueba directa cara a cara en los
+cuatro datasets significativos ah\'i muestra que deshabilitar la
+reponderaci\'on (es decir, usar el modo \emph{puro} de solo
+crecimiento de la Secci\'on~3.3) colapsa el efecto de vuelta a la
+paridad con APPNP sin modificar en los cuatro. En ogbn-arxiv ocurre lo
+opuesto: es espec\'ificamente el modo puro, de solo crecimiento, el que
+produce el resultado principal de la Tabla~\ref{tab:arxiv-headline}.
+Interpretamos esto como evidencia de que los dos mecanismos estudiados
+en este trabajo -- reponderar aristas existentes y hacer crecer el
+grafo con nuevas -- no son intercambiables, y cu\'al es el ingrediente
+activo depende del r\'egimen: en grafos m\'as peque\~nos, densos y con
+id\'entica distribuci\'on, ajustar continuamente cu\'anto se conf\'ia
+en cada arista existente es en s\'i mismo informativo; en un grafo
+mucho m\'as grande bajo un cambio de distribuci\'on temporal genuino,
+la se\~nal de recompensa que impulsa la reponderaci\'on proviene
+\'unicamente de la retroalimentaci\'on de nodos de entrenamiento, y
+ahi los nodos de entrenamiento y de prueba provienen de \'epocas
+estructuralmente distintas del grafo de citas, por lo que agregar
+estructura nueva seleccionada por feromona, dejando el peso de cada
+arista uniforme, es la elecci\'on m\'as robusta. Este hallazgo
+dependiente del r\'egimen predice \emph{cu\'al} mitad del mecanismo
+habilitar seg\'un la escala y las propiedades distribucionales del
+grafo objetivo, en lugar de una sola configuraci\'on universalmente
+\'optima.
+
+\section{Limitaciones}
+
+La limitaci\'on central de este estudio es computacional. Todos los
+resultados en ogbn-arxiv se obtuvieron con entrenamiento por lote
+completo (full-batch) en una sola laptop de uso personal, no en un
+cl\'uster de c\'omputo compartido: una GPU NVIDIA GeForce RTX 5060
+Laptop con 8\,GB de VRAM, un procesador Intel Core i5-13420H de 13.\textsuperscript{a}
+generaci\'on (8 n\'ucleos / 12 hilos) y 32\,GB de memoria RAM, con
+PyTorch 2.11 y CUDA 12.8. El mecanismo de reconexi\'on din\'amica mantiene un conjunto de
+candidatas y un conjunto de aristas activas que cambian de forma a lo
+largo de las \'epocas de entrenamiento, lo cual se dise\~n\'o para
+entrenamiento por lote completo y no se adapt\'o a entrenamiento por
+mini-lotes o muestreo de vecinos. Esto limit\'o nuestra validaci\'on a
+gran escala a un \'unico grafo del tama\~no de ogbn-arxiv; grafos m\'as
+grandes del Open Graph Benchmark como ogbn-products (61.8 millones de
+aristas) son sustancialmente m\'as densos y requerir\'ian considerablemente
+m\'as memoria de GPU o una reformulaci\'on del mecanismo de reconexi\'on
+compatible con mini-lotes, ambas direcciones que dejamos para trabajo
+futuro, dado que nuestro resultado m\'as fuerte (Secci\'on~5.1) se
+obtuvo precisamente en el \'unico grafo a gran escala con cambio de
+distribuci\'on genuino que pudimos probar.
+
+\section{Conclusi\'on}
+
+Presentamos un mecanismo de reconexi\'on din\'amica de grafos guiado
+por feromona, inspirado directamente en la Optimizaci\'on por Colonia
+de Hormigas, construido sobre APPNP. Al separar expl\'icitamente el
+crecimiento estructural de la reponderaci\'on de aristas, mostramos que
+la variante pura, de solo crecimiento, produce una mejora notablemente
+consistente sobre APPNP sin modificar en ogbn-arxiv bajo un cambio de
+distribuci\'on temporal genuino: una victoria perfecta de 30 de 30
+semillas en macro-F1 con $p<10^{-8}$, el resultado m\'as fuerte de este
+programa de investigaci\'on. Un control dedicado de promoci\'on
+aleatoria confirma que esto no es simplemente un artefacto de agregar
+m\'as estructura: la selecci\'on de aristas guiada por feromona captura
+aproximadamente dos tercios de la ganancia total, el resto atribuible
+al crecimiento estructural por s\'i solo. El mismo mecanismo generaliza,
+sin da\~no significativo, a cuatro de seis benchmarks est\'andar
+adicionales. En conjunto, estos resultados respaldan la reconexi\'on
+din\'amica inspirada en ACO como una herramienta pr\'actica y bien
+validada para recuperar informaci\'on perdida por un grafo de entrada
+incompleto u obsoleto, particularmente bajo el tipo de cambio de
+distribuci\'on que los m\'etodos de grafo est\'atico est\'an menos
+preparados para manejar.
+
+%
+% ---- Bibliograf\'ia ----
+%
+\bibliographystyle{splncs04}
+\bibliography{refs}
+
+\end{document}

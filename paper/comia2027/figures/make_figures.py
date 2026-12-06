@@ -157,7 +157,7 @@ hist_plain = pd.read_csv(
 hist_pure = pd.read_csv(
     f"{ROOT}/results_ogbn_arxiv_rewire_pure_pilot2/histories/ogbn_arxiv__pherognn_rewire_appnp_pure__seed0.csv")
 
-fig, axes = plt.subplots(1, 2, figsize=(5.6, 2.5))
+fig, axes = plt.subplots(1, 3, figsize=(7.0, 2.3))
 
 ax = axes[0]
 original_edges = hist_pure["num_active_edges"].iloc[0]
@@ -167,10 +167,10 @@ ax.axhline(original_edges / 1e6, color="0.5", linewidth=0.9, linestyle="--",
            label="Static graph (plain APPNP)")
 ax.set_xlabel("Training epoch")
 ax.set_ylabel("Active edges (millions)")
-ax.set_title("Structural growth", fontsize=9)
+ax.set_title("Structural growth", fontsize=8.5)
 for spine in ["top", "right"]:
     ax.spines[spine].set_visible(False)
-ax.legend(fontsize=6.5, loc="lower right")
+ax.legend(fontsize=6, loc="upper left", handletextpad=0.4)
 
 ax = axes[1]
 ax.plot(hist_plain["epoch"], hist_plain["test_macro_f1"], color="0.5",
@@ -179,10 +179,40 @@ ax.plot(hist_pure["epoch"], hist_pure["test_macro_f1"], color="black",
         linewidth=1.1, label="Pure rewiring")
 ax.set_xlabel("Training epoch")
 ax.set_ylabel("Test Macro-F1")
-ax.set_title("Learning curve", fontsize=9)
+ax.set_title("Learning curve", fontsize=8.5)
 for spine in ["top", "right"]:
     ax.spines[spine].set_visible(False)
-ax.legend(fontsize=6.5, loc="lower right")
+ax.legend(fontsize=6, loc="lower right", handletextpad=0.4)
+
+# Third panel: pilot-then-scale significance convergence (Wilcoxon p-value
+# vs. cumulative seed count), using the same 30-seed combined dataset as
+# Figure "arxiv-paired". Confirms the effect strengthens, not weakens, as
+# seeds accumulate -- the opposite of what a noise-driven effect would do.
+from scipy.stats import wilcoxon
+seed_order = list(range(30))
+checkpoints = [5, 10, 15, 20, 25, 30]
+p_f1, p_acc = [], []
+for n in checkpoints:
+    s = seed_order[:n]
+    d_f1 = (pure.loc[s, "macro_f1"] - plain.loc[s, "macro_f1"]).values
+    d_acc = (pure.loc[s, "accuracy"] - plain.loc[s, "accuracy"]).values
+    p_f1.append(wilcoxon(d_f1).pvalue)
+    p_acc.append(wilcoxon(d_acc).pvalue)
+
+ax = axes[2]
+ax.plot(checkpoints, p_f1, color="black", marker="^", markersize=4,
+        linewidth=1.1, label="Macro-F1")
+ax.plot(checkpoints, p_acc, color="0.5", marker="o", markersize=4,
+        linewidth=1.0, linestyle="--", label="Accuracy")
+ax.axhline(0.05, color="black", linewidth=0.6, linestyle=":")
+ax.text(5, 0.05, "$p=0.05$", fontsize=6, ha="left", va="bottom")
+ax.set_yscale("log")
+ax.set_xlabel("Cumulative seeds")
+ax.set_ylabel("Wilcoxon $p$-value")
+ax.set_title("Significance convergence", fontsize=8.5)
+for spine in ["top", "right"]:
+    ax.spines[spine].set_visible(False)
+ax.legend(fontsize=6, loc="lower left", handletextpad=0.4)
 
 fig.tight_layout()
 fig.savefig(f"{ROOT}/paper/comia2027/figures/fig4_training_dynamics.pdf")

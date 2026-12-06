@@ -4,6 +4,8 @@
 \usepackage{graphicx}
 \usepackage{booktabs}
 \usepackage{amsmath}
+\usepackage{enumitem}
+\setlist{noitemsep,topsep=2pt}
 %
 \begin{document}
 %
@@ -48,9 +50,8 @@ el mismo efecto: promover el mismo n\'umero de aristas candidatas
 elegidas \emph{al azar} tambi\'en supera a la l\'inea base, pero la
 selecci\'on guiada por feromona supera significativamente a ese control
 de promoci\'on aleatoria con un margen adicional y no redundante (15 de
-15 semillas, $p_{\text{holm}}=0.00018$ tras correcci\'on de Holm),
-aproximadamente el doble del margen que la promoci\'on aleatoria
-obtiene por s\'i sola sobre la l\'inea base. Adem\'as, validamos el
+15 semillas, $p_{\text{holm}}=0.00018$), el doble del margen de la
+promoci\'on aleatoria. Adem\'as, validamos el
 mecanismo general en una familia de seis grafos m\'as peque\~nos de
 citas, co-compra y coautor\'ia, donde supera significativamente a APPNP
 sin modificar en cuatro de seis datasets, sin da\~no significativo en
@@ -71,14 +72,12 @@ tratan el grafo de entrada como una descripci\'on fija y correcta de
 las relaciones entre nodos. En la pr\'actica, el grafo que recibe el
 modelo es frecuentemente un proxy imperfecto de las relaciones que
 realmente importan para la tarea: los grafos de citas omiten conexiones
-indirectas pero relevantes, los grafos de hiperv\'inculos mezclan
-se\~nal con ruido, y en todos los casos el grafo fue construido con un
-prop\'osito distinto al de optimizar un clasificador espec\'ifico. Los
-m\'etodos de \emph{reconexi\'on de grafos} (graph rewiring) responden a
-esto modificando el conjunto de aristas que ve el modelo, t\'ipicamente
-como un paso de preprocesamiento calculado una sola vez antes del
-entrenamiento~\cite{gasteiger2019gdc,topping2022sdrf}, en lugar de
-tratar la estructura dada como inmutable.
+indirectas pero relevantes, y en todos los casos el grafo fue
+construido con un prop\'osito distinto al de optimizar un clasificador
+espec\'ifico. Los m\'etodos de \emph{reconexi\'on de grafos} (graph
+rewiring) responden a esto modificando el conjunto de aristas que ve el
+modelo, t\'ipicamente como un paso de preprocesamiento calculado una
+sola vez antes del entrenamiento~\cite{gasteiger2019gdc,topping2022sdrf}.
 
 Este trabajo estudia un mecanismo de reconexi\'on de grafos inspirado
 directamente en la Optimizaci\'on por Colonia de Hormigas
@@ -142,9 +141,8 @@ Nuestras principales contribuciones son:
 \textbf{GNN de paso de mensajes.} Las Redes Convolucionales de
 Grafos~\cite{kipf2017gcn}, las Redes de Atenci\'on de
 Grafos~\cite{velickovic2018gat} y GraphSAGE~\cite{hamilton2017graphsage}
-agregan informaci\'on a lo largo de las aristas de un grafo de entrada
-fijo, difiriendo principalmente en c\'omo se ponderan las
-contribuciones de los vecinos. APPNP~\cite{klicpera2019appnp} desacopla
+agregan informaci\'on por las aristas de un grafo fijo, con distintas
+formas de ponderar a los vecinos. APPNP~\cite{klicpera2019appnp} desacopla
 la transformaci\'on de caracter\'isticas de la propagaci\'on: un
 clasificador superficial produce una predicci\'on inicial, que luego se
 difunde por el grafo durante $K$ saltos con un teletransporte de vuelta
@@ -172,12 +170,11 @@ est\'atica y sin etiquetas del grafo de entrada calculada una sola vez.
 
 \textbf{ACO y aprendizaje inspirado en enjambres.} La Optimizaci\'on
 por Colonia de Hormigas~\cite{dorigo2004aco} resuelve problemas
-combinatorios haciendo que agentes simples depositen y sigan rastros de
-feromona que convergen probabil\'isticamente en buenas soluciones
-mediante refuerzo y evaporaci\'on. Tomamos exactamente esta din\'amica
-de evaporar/reforzar/promover y la aplicamos directamente al problema
-de elegir qu\'e aristas debe ver una GNN, en lugar de a un objetivo
-tradicional de ACO como un problema de ruta m\'as corta o de
+combinatorios con agentes simples que depositan y siguen rastros de
+feromona, convergiendo en buenas soluciones mediante refuerzo y
+evaporaci\'on. Aplicamos esta misma din\'amica de
+evaporar/reforzar/promover al problema de elegir qu\'e aristas debe ver
+una GNN, en lugar de a un objetivo cl\'asico de ACO como ruteo o
 programaci\'on de tareas.
 
 \textbf{Benchmarks.} El Open Graph Benchmark~\cite{hu2020ogb}
@@ -261,14 +258,18 @@ aristas y pesos que est\'en activos en ese momento.
 \begin{figure}
 \centering
 \includegraphics[width=\textwidth]{figures/fig4_training_dynamics.pdf}
-\caption{Din\'amica de entrenamiento en ogbn-arxiv para una semilla
-representativa (tama\~no de efecto mediano entre las 30 reportadas en
-la Tabla~\ref{tab:arxiv-headline}). Izquierda: el conjunto de aristas
-activas crece en pasos discretos de promoci\'on en lugar de fijarse una
-sola vez antes de entrenar, a diferencia de GDC o SDRF. Derecha: el
-macro-F1 de prueba de la variante reconectada se mantiene por encima de
-APPNP sin modificar desde etapas tempranas del entrenamiento, no solo en
-la convergencia.}\label{fig:training-dynamics}
+\caption{Izquierda y centro: din\'amica de entrenamiento en ogbn-arxiv
+para una semilla representativa (tama\~no de efecto mediano entre las
+30 reportadas en la Tabla~\ref{tab:arxiv-headline}). El conjunto de
+aristas activas crece en pasos discretos de promoci\'on en lugar de
+fijarse una sola vez antes de entrenar, a diferencia de GDC o SDRF, y
+el macro-F1 de prueba de la variante reconectada se mantiene por
+encima de APPNP sin modificar desde etapas tempranas del entrenamiento,
+no solo en la convergencia. Derecha: valor $p$ de Wilcoxon pareado
+contra el n\'umero acumulado de semillas para ambas m\'etricas,
+confirmando la disciplina de piloto-y-escalamiento de la
+Secci\'on~4.3 -- el efecto se fortalece, en lugar de regresar hacia el
+ruido, conforme se acumulan semillas.}\label{fig:training-dynamics}
 \end{figure}
 
 \subsection{Control de promoci\'on aleatoria}
@@ -528,13 +529,11 @@ la se\~nal de recompensa que impulsa la reponderaci\'on proviene
 ahi los nodos de entrenamiento y de prueba provienen de \'epocas
 estructuralmente distintas del grafo de citas, por lo que agregar
 estructura nueva seleccionada por feromona, dejando el peso de cada
-arista uniforme, es la elecci\'on m\'as robusta. Consideramos que este
-hallazgo dependiente del r\'egimen es, para la pr\'actica, m\'as
-informativo que una \'unica recomendaci\'on global: predice \emph{cu\'al}
-mitad de un mecanismo de reconexi\'on guiada por feromona habilitar
-seg\'un la escala y las propiedades distribucionales del grafo
-objetivo, en lugar de afirmar que una sola configuraci\'on es
-universalmente la mejor.
+arista uniforme, es la elecci\'on m\'as robusta. Este hallazgo
+dependiente del r\'egimen predice \emph{cu\'al} mitad del mecanismo
+habilitar seg\'un la escala y las propiedades distribucionales del
+grafo objetivo, en lugar de una sola configuraci\'on universalmente
+\'optima.
 
 \section{Limitaciones}
 
@@ -554,12 +553,9 @@ grandes del Open Graph Benchmark como ogbn-products (61.8 millones de
 aristas) son sustancialmente m\'as densos y requerir\'ian considerablemente
 m\'as memoria de GPU o una reformulaci\'on del mecanismo de reconexi\'on
 compatible con mini-lotes, ambas direcciones que dejamos para trabajo
-futuro. Consideramos esta una direcci\'on importante precisamente
-porque nuestro resultado m\'as fuerte (Secci\'on~5.1) se obtuvo en el
-\'unico grafo a gran escala y con cambio de distribuci\'on genuino que
-pudimos probar -- validarlo a\'un m\'as a mayor escala es el siguiente
-paso natural una vez resueltas las limitaciones de hardware e
-ingenier\'ia mencionadas.
+futuro, dado que nuestro resultado m\'as fuerte (Secci\'on~5.1) se
+obtuvo precisamente en el \'unico grafo a gran escala con cambio de
+distribuci\'on genuino que pudimos probar.
 
 \section{Conclusi\'on}
 
@@ -574,9 +570,8 @@ semillas en macro-F1 con $p<10^{-8}$, el resultado m\'as fuerte de este
 programa de investigaci\'on. Un control dedicado de promoci\'on
 aleatoria confirma que esto no es simplemente un artefacto de agregar
 m\'as estructura: la selecci\'on de aristas guiada por feromona captura
-aproximadamente dos tercios de la ganancia total sobre la l\'inea base,
-siendo el tercio restante atribuible al crecimiento estructural por
-s\'i solo, sin importar la selecci\'on. El mismo mecanismo generaliza,
+aproximadamente dos tercios de la ganancia total, el resto atribuible
+al crecimiento estructural por s\'i solo. El mismo mecanismo generaliza,
 sin da\~no significativo, a cuatro de seis benchmarks est\'andar
 adicionales. En conjunto, estos resultados respaldan la reconexi\'on
 din\'amica inspirada en ACO como una herramienta pr\'actica y bien
