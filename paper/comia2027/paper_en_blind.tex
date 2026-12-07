@@ -141,13 +141,13 @@ diffuse over an edge set that changes shape during training.
 replaces the input adjacency with a diffusion-based, denser matrix
 computed once, before training. Curvature-based rewiring methods such
 as SDRF~\cite{topping2022sdrf} add or remove edges to relieve
-information bottlenecks (over-squashing), guided by a differential
--geometric notion of edge curvature rather than task feedback. Our
-mechanism differs from both in being \emph{dynamic} and
-\emph{task-driven}: candidate edges are scored throughout training by
-how well they would propagate the model's own evolving, train-label
--derived reliability signal, rather than by a static, label-free
-property of the input graph computed once.
+information bottlenecks (over-squashing), guided by a notion of edge
+curvature rather than by task feedback. Our mechanism differs from both
+in being \emph{dynamic} and \emph{task-driven}: candidate edges are
+scored throughout training by how well they would propagate the
+model's own evolving reliability signal, derived from training labels,
+rather than by a static, label-free property of the input graph
+computed once.
 
 \textbf{ACO and swarm-inspired learning.} Ant Colony
 Optimization~\cite{dorigo2004aco} solves combinatorial problems by
