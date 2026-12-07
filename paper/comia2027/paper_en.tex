@@ -60,7 +60,9 @@ to an incomplete or noisy input graph.
 
 Most Graph Neural Network (GNN) architectures~\cite{kipf2017gcn,velickovic2018gat,hamilton2017graphsage,klicpera2019appnp}
 treat the input graph as a fixed, correct description of the
-relationships between nodes. In practice, the graph handed to the model
+relationships between nodes -- not a corner case, but the default
+assumption across virtually every mainstream message-passing variant.
+In practice, the graph handed to the model
 is frequently an imperfect proxy for the relationships that actually
 matter for the task: citation graphs omit indirect but relevant
 connections, hyperlink graphs mix signal with noise, and in every case
@@ -113,7 +115,10 @@ Our main contributions are:
       edge selection specifically, as opposed to simply adding more
       structure. Pheromone-guided selection significantly outperforms a
       size-matched random control, showing the ACO mechanism is doing
-      real, non-redundant work.
+      real, non-redundant work -- a causal check that dynamic-rewiring
+      papers rarely run, typically attributing gains to the proposed
+      selection policy without first ruling out that any added edges
+      would do.
 \item We validate the same mechanism on six additional, smaller
       benchmarks spanning citation, co-purchase, and co-authorship
       graphs, confirming it generalizes with zero significant harm on
@@ -518,7 +523,11 @@ harm, to four of six additional standard benchmarks. Together, these
 results support ACO-inspired dynamic rewiring as a practical, well
 -validated tool for recovering information lost to an incomplete or
 outdated input graph, particularly under the kind of distribution shift
-that static-graph methods are least equipped to handle.
+that static-graph methods are least equipped to handle. More broadly,
+we see the random-promotion control itself as a reusable contribution:
+a low-cost causal check that any dynamic-rewiring method can run before
+attributing its gains to a specific selection policy, something the
+current literature rarely does explicitly.
 
 %
 % ---- Bibliography ----

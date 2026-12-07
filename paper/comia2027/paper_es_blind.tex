@@ -66,7 +66,8 @@ perdida por un grafo de entrada incompleto o ruidoso.
 La mayor\'ia de las arquitecturas de Redes Neuronales de Grafos
 (GNN)~\cite{kipf2017gcn,velickovic2018gat,hamilton2017graphsage,klicpera2019appnp}
 tratan el grafo de entrada como una descripci\'on fija y correcta de
-las relaciones entre nodos. En la pr\'actica, el grafo que recibe el
+las relaciones entre nodos -- no un caso marginal, sino el supuesto
+por defecto. En la pr\'actica, el grafo que recibe el
 modelo es frecuentemente un proxy imperfecto de las relaciones que
 realmente importan para la tarea: los grafos de citas omiten conexiones
 indirectas pero relevantes, y en todos los casos el grafo fue
@@ -126,7 +127,9 @@ Nuestras principales contribuciones son:
       feromona, en contraste con simplemente agregar m\'as estructura.
       La selecci\'on guiada por feromona supera significativamente a un
       control aleatorio de tama\~no equivalente, mostrando que el
-      mecanismo ACO realiza un trabajo real y no redundante.
+      mecanismo ACO realiza un trabajo real y no redundante -- una
+      verificaci\'on causal que rara vez se hace en la literatura de
+      reconexi\'on din\'amica.
 \item Validamos el mismo mecanismo en seis benchmarks adicionales m\'as
       peque\~nos, que abarcan grafos de citas, co-compra y
       coautor\'ia, confirmando que generaliza sin da\~no significativo
@@ -156,14 +159,13 @@ por una matriz m\'as densa basada en difusi\'on, calculada una sola vez
 antes del entrenamiento. Los m\'etodos de reconexi\'on basados en
 curvatura como SDRF~\cite{topping2022sdrf} agregan o eliminan aristas
 para aliviar cuellos de botella de informaci\'on (over-squashing),
-guiados por una noci\'on geom\'etrico-diferencial de curvatura de
-arista en lugar de retroalimentaci\'on de la tarea. Nuestro mecanismo
+guiados por la curvatura de la arista y no por la tarea. Nuestro mecanismo
 difiere de ambos en que es \emph{din\'amico} y est\'a \emph{guiado por
 la tarea}: las aristas candidatas se eval\'uan durante todo el
 entrenamiento seg\'un qu\'e tan bien propagar\'ian la se\~nal de
 confiabilidad del propio modelo, derivada de las etiquetas de
-entrenamiento y en evoluci\'on constante, en lugar de una propiedad
-est\'atica y sin etiquetas del grafo de entrada calculada una sola vez.
+entrenamiento, en lugar de una propiedad est\'atica del grafo
+calculada una sola vez.
 
 \textbf{ACO y aprendizaje inspirado en enjambres.} La Optimizaci\'on
 por Colonia de Hormigas~\cite{dorigo2004aco} resuelve problemas
@@ -517,16 +519,13 @@ produce el resultado principal de la Tabla~\ref{tab:arxiv-headline}.
 Interpretamos esto como evidencia de que los dos mecanismos estudiados
 en este trabajo -- reponderar aristas existentes y hacer crecer el
 grafo con nuevas -- no son intercambiables, y cu\'al es el ingrediente
-activo depende del r\'egimen: en grafos m\'as peque\~nos, densos y con
-id\'entica distribuci\'on, ajustar continuamente cu\'anto se conf\'ia
-en cada arista existente es en s\'i mismo informativo; en un grafo
-mucho m\'as grande bajo un cambio de distribuci\'on temporal genuino,
-la se\~nal de recompensa que impulsa la reponderaci\'on proviene
-\'unicamente de la retroalimentaci\'on de nodos de entrenamiento, y
-ahi los nodos de entrenamiento y de prueba provienen de \'epocas
-estructuralmente distintas del grafo de citas, por lo que agregar
-estructura nueva seleccionada por feromona, dejando el peso de cada
-arista uniforme, es la elecci\'on m\'as robusta. Este hallazgo
+activo depende del r\'egimen: en grafos peque\~nos y densos con
+id\'entica distribuci\'on, ajustar cu\'anto se conf\'ia en cada arista
+existente ya es informativo; en un grafo grande bajo cambio de
+distribuci\'on temporal genuino, donde entrenamiento y prueba
+provienen de \'epocas distintas del grafo de citas, agregar
+estructura nueva seleccionada por feromona con peso uniforme es la
+elecci\'on m\'as robusta. Este hallazgo
 dependiente del r\'egimen predice \emph{cu\'al} mitad del mecanismo
 habilitar seg\'un la escala y las propiedades distribucionales del
 grafo objetivo, en lugar de una sola configuraci\'on universalmente
@@ -575,7 +574,10 @@ din\'amica inspirada en ACO como una herramienta pr\'actica y bien
 validada para recuperar informaci\'on perdida por un grafo de entrada
 incompleto u obsoleto, particularmente bajo el tipo de cambio de
 distribuci\'on que los m\'etodos de grafo est\'atico est\'an menos
-preparados para manejar.
+preparados para manejar. De manera m\'as general, vemos este control
+como una contribuci\'on reutilizable: una verificaci\'on causal de
+bajo costo que la literatura de reconexi\'on din\'amica rara vez
+aplica.
 
 %
 % ---- Bibliograf\'ia ----
